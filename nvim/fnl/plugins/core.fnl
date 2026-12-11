@@ -68,8 +68,8 @@
 ;;;;;;;;;;;;;; diagnostics ;;;;;;;;;;;;;;
 (set vim.diagnostic.severity_sort true)
 (set vim.diagnostic.update_in_insert false)
-(vim.keymap.set :n "[d" vim.diagnostic.goto_prev {:desc "Prev Diagnostic"})
-(vim.keymap.set :n "]d" vim.diagnostic.goto_next {:desc "Next Diagnostic"})
+(vim.keymap.set :n "[d" #(vim.diagnostic.jump {:count -1}) {:desc "Prev Diagnostic"})
+(vim.keymap.set :n "]d" #(vim.diagnostic.jump {:count 1}) {:desc "Next Diagnostic"})
 (vim.keymap.set :n "gl" #(vim.diagnostic.open_float) {:desc "Show Diagnostic Float"})
 (vim.keymap.set :n "<leader>dl" #(vim.diagnostic.setloclist) {:desc "Diagnostic LocList"})
 (vim.keymap.set :n "<leader>dq" #(vim.diagnostic.setqflist) {:desc "Diagnostic QuickfixList"})
@@ -91,7 +91,8 @@
     :group (vim.api.nvim_create_augroup :UserLspConfig {})
     :callback (lambda [args]
                 (if vim.g.lsp_disabled
-                    (vim.lsp.stop_client args.data.client_id)
+                    (let [client (vim.lsp.get_client_by_id args.data.client_id)]
+                      (when client (client:stop)))
                     (let [bufnr args.buf
                           buf-map (lambda [mode lhs rhs desc]
                                     (vim.keymap.set mode lhs rhs {:buffer bufnr :silent true :desc desc}))]
@@ -112,7 +113,8 @@
           (vim.cmd "LspStart")
           (vim.notify "LSP: 已启动" vim.log.levels.INFO))
         (do
-          (vim.lsp.stop_client (vim.lsp.get_clients))
+          (each [_ client (ipairs (vim.lsp.get_clients))]
+            (client:stop))
           (set vim.g.lsp_disabled true)
           (vim.notify "LSP: 已停止 (运行 :LspToggle 重新启动)" vim.log.levels.WARN))))
   {:desc "切换 LSP 开关"})

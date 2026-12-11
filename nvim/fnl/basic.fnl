@@ -46,8 +46,11 @@
 (vim.api.nvim_create_autocmd "TextYankPost" {
     :desc "Highlight yanked text"
     :callback
-        #(vim.highlight.on_yank {
-            :timeout 200})})
+        #(if (= 1 (vim.fn.has "nvim-0.13"))
+             (vim.hl.hl_op {
+                 :timeout 200})
+             (vim.highlight.on_yank {
+                 :timeout 200}))})
 
 (vim.api.nvim_create_autocmd "BufReadPost" {
     :desc "Auto restore cursor"

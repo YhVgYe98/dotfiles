@@ -67,6 +67,7 @@ user level LANG
 ## password:
 
 + pass
++ pass-otp
 + wl-clipboard
 + qtpass (GUI)
 

@@ -30,11 +30,44 @@
            :columns ["permissions" "size" "mtime" "icon"]}))
 
 ;;;;;;;;;;;;;; git ;;;;;;;;;;;;;;
+;; 键位必须建在 on_attach 里: 新版 gitsigns 不再自带默认映射
 (table.insert PKG (mt
     ["lewis6991/gitsigns.nvim"]
     :lazy true
     :event "VeryLazy"
-    :opts {}))
+    :opts {:word_diff true
+           :on_attach (lambda [buf]
+             (let [gs (require :gitsigns)
+                   map (lambda [mode lhs rhs desc]
+                         (vim.keymap.set mode lhs rhs
+                                         {:buffer buf :desc desc}))]
+               (map :n "]h" #(gs.nav_hunk :next) "Next hunk")
+               (map :n "[h" #(gs.nav_hunk :prev) "Prev hunk")
+               (map :n "<leader>hp" #(gs.preview_hunk_inline) "Preview hunk inline")
+               (map :n "<leader>hP" #(gs.preview_hunk) "Preview hunk float")
+               (map :n "<leader>hb" #(gs.blame_line) "Blame line")
+               (map :n "<leader>hd" #(gs.diffthis) "Diff vs index")
+               (map :n "<leader>hD" #(gs.diffthis "~1") "Diff vs ~1")
+               (map :n "<leader>hs" #(gs.stage_hunk) "Stage hunk")
+               (map :n "<leader>hr" #(gs.reset_hunk) "Reset hunk")
+               (map :n "<leader>hu" #(gs.undo_stage_hunk) "Undo stage hunk")
+               (map :n "<leader>hS" #(gs.stage_buffer) "Stage buffer")
+               (map :n "<leader>hR" #(gs.reset_buffer) "Reset buffer")
+               (map :x "<leader>hs" #(gs.stage_hunk [(vim.fn.line ".") (vim.fn.line "v")]) "Stage selection")
+               (map :x "<leader>hr" #(gs.reset_hunk [(vim.fn.line ".") (vim.fn.line "v")]) "Reset selection")))}))
+
+;; 分支/提交级 diff: 工作区 vs 索引, 分支 vs 上游, 单文件历史
+(table.insert PKG (mt
+    ["sindrets/diffview.nvim"]
+    :lazy true
+    :cmd ["DiffviewOpen" "DiffviewClose" "DiffviewFileHistory"
+          "DiffviewToggleFiles" "DiffviewFocusFiles" "DiffviewRefresh"]
+    :dependencies ["nvim-lua/plenary.nvim"]
+    :keys [(mt ["<leader>gd" "<cmd>DiffviewOpen<cr>"] :desc "Diff: 工作区 vs 索引")
+           (mt ["<leader>gD" "<cmd>DiffviewOpen origin/master...HEAD<cr>"] :desc "Diff: 分支 vs 上游")
+           (mt ["<leader>gh" "<cmd>DiffviewFileHistory %<cr>"] :desc "Diff: 当前文件历史")
+           (mt ["<leader>gH" "<cmd>DiffviewFileHistory<cr>"] :desc "Diff: 全仓库历史")
+           (mt ["<leader>gq" "<cmd>DiffviewClose<cr>"] :desc "Diff: 关闭")]))
 
 ;;;;;;;;;;;;;; utils ;;;;;;;;;;;;;;
 (table.insert PKG (mt

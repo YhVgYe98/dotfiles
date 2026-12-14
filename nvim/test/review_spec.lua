@@ -126,6 +126,13 @@ check("NVIM_NO_LINT=1 关闭 C 的 lint", function()
     "lint 仍然启用: " .. vim.inspect(res.stdout))
 end)
 
+check("远程走内置 :connect", function()
+  expect(vim.fn.exists(":connect") > 0, ":connect 不存在")
+  expect(vim.fn.maparg(" rc", "n") ~= "", "<leader>rc 未映射")
+  expect(vim.fn.maparg(" rs", "n") ~= "", "<leader>rs 未映射")
+  expect(vim.fn.exists(":RemoteStart") == 0, "remote-nvim 仍然定义着 :RemoteStart")
+end)
+
 vim.fn.delete(root, "rf")
 
 if #fail == 0 then

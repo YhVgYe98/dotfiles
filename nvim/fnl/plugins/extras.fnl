@@ -110,25 +110,18 @@
                      :prompt_for_file_name false}}          ; 不提示输入文件名, 用时间戳
     :keys [(mt ["<leader>pi" "<cmd>PasteImage<cr>"] :desc "Paste image from clipboard")]))
 
-;;;;;;;;;;;;;; remote-nvim ;;;;;;;;;;;;;;
-;; VSCode 式 SSH 远程开发: 远端装独立 nvim + 同步本地 config, 跑 headless server, 本地 TUI 连接
-;; 命令: :RemoteStart / :RemoteStop / :RemoteInfo / :RemoteCleanup / :RemoteConfigDel / :RemoteLog
-;; 首次连接远端会: 装 nvim release → 同步本地 config → lazy 联网装插件 → mason 联网装 LSP server
-;; 默认配置即等同于 VSCode Remote-SSH 的远端 bootstrap 行为
-(table.insert PKG (mt
-    ["amitds1997/remote-nvim.nvim"]
-    :version "*"
-    :lazy true
-    :cmd ["RemoteStart" "RemoteStop" "RemoteInfo"
-          "RemoteCleanup" "RemoteConfigDel" "RemoteLog"]
-    :dependencies ["nvim-lua/plenary.nvim"
-                   "MunifTanjim/nui.nvim"
-                   "nvim-telescope/telescope.nvim"]
-    :keys [(mt ["<leader>rs" "<cmd>RemoteStart<cr>"]    :desc "Remote: Start")
-           (mt ["<leader>rS" "<cmd>RemoteStop<cr>"]     :desc "Remote: Stop")
-           (mt ["<leader>ri" "<cmd>RemoteInfo<cr>"]     :desc "Remote: Info")
-           (mt ["<leader>rC" "<cmd>RemoteCleanup<cr>"]  :desc "Remote: Cleanup")
-           (mt ["<leader>rl" "<cmd>RemoteLog<cr>"]      :desc "Remote: Log")]
-    :opts {}))
+;;;;;;;;;;;;;; remote ;;;;;;;;;;;;;;
+;; 用 0.13 内置的 :connect 取代 remote-nvim.nvim (省掉 telescope 依赖)
+;; :connect            菜单里选已发现的 nvim server (含 ssh 会话)
+;; :connect ssh://host 远端有 nvim 且版本够就用, 否则自动装; 配置拷到 ~/.config/nvim-remote/
+;; 断线后远端继续跑, 再 :connect ssh://host 接回; :detach! 让 UI 断开时远端不退出
+;; 要求: 密钥登录 (ssh 走 BatchMode=yes, 不会提示输入密码)
+(vim.keymap.set :n "<leader>rc" "<cmd>connect<cr>" {:desc "Remote: connect (menu)"})
+(vim.keymap.set :n "<leader>rs"
+  #(vim.ui.input {:prompt "ssh://host[:port] "}
+     (lambda [input]
+       (when (and input (~= input ""))
+         (vim.cmd (.. "connect ssh://" input)))))
+  {:desc "Remote: connect via ssh"})
 
 PKG

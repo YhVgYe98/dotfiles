@@ -2,7 +2,8 @@
     : set-opts
     : mt
     : req-at
-    : call-at}
+    : call-at
+    : lsp-enabled}
 (require :utils))
 
 (local PKG {})
@@ -71,7 +72,7 @@
                   header [title author ""]]
               (vim.fn.writefile header today-file))))
         (call-at :orgmode :setup opts)
-        (when (not (= vim.env.NVIM_NO_LSP "1")) (vim.lsp.enable "org"))
+        (when lsp-enabled (vim.lsp.enable "org"))
         (vim.api.nvim_create_autocmd "FileType" {
             :pattern "org"
             :callback #(do

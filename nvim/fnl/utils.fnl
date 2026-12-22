@@ -1,3 +1,8 @@
+;; LSP 开关: 本地可用 NVIM_NO_LSP=1 关闭; remote-ssh 会话 (NVIM_APPNAME=nvim-remote) 一律关闭
+(local lsp-enabled
+  (and (not (= vim.env.NVIM_NO_LSP "1"))
+       (not (= vim.env.NVIM_APPNAME "nvim-remote"))))
+
 (lambda set-opts [target ...]
   "apply operator to field of vim.opt/vim.opt_local/vim.opt_global at runtime"
   (let [args [...]
@@ -56,4 +61,5 @@
 : mt
 : req-at
 : call-at
+: lsp-enabled
 }

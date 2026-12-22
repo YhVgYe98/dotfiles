@@ -2,15 +2,15 @@
     : set-opts
     : mt
     : req-at
-    : call-at}
+    : call-at
+    : lsp-enabled}
 (require :utils))
 
 
 (local PKG {})
 
-;; LSP 开关: NVIM_NO_LSP=1 启动时禁用 LSP (远程服务器), 运行时 :LspToggle 切换
+;; LSP 开关见 utils.lsp-enabled: NVIM_NO_LSP=1 或 remote-ssh 会话 (NVIM_APPNAME=nvim-remote) 时禁用
 ;; 用显式 = "1" 判断, 避免 Lua 中 "0"/"" 也为 truthy 的坑
-(local lsp-enabled (not (= vim.env.NVIM_NO_LSP "1")))
 
 ;;;;;;;;;; treesitter ;;;;;;;;;;;;;;
 (table.insert PKG (mt
@@ -80,10 +80,11 @@
     ["williamboman/mason-lspconfig.nvim"]
     :lazy true
     :event "VeryLazy"
+    :cond lsp-enabled
     :dependencies [(mt ["williamboman/mason.nvim"] :opts {})
                    "neovim/nvim-lspconfig"]
     :opts_extend ["ensure_installed"]
-    :opts {:ensure_installed ["lua_ls" "fennel_ls"]
+    :opts {:ensure_installed (if lsp-enabled ["lua_ls" "fennel_ls"] [])
            :automatic_enable lsp-enabled}))
 
 

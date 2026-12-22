@@ -30,7 +30,7 @@
            :columns ["permissions" "size" "mtime" "icon"]}))
 
 ;;;;;;;;;;;;;; git ;;;;;;;;;;;;;;
-;; 键位必须建在 on_attach 里: 新版 gitsigns 不再自带默认映射
+;; Buffer-local maps require the current gitsigns on_attach API.
 (table.insert PKG (mt
     ["lewis6991/gitsigns.nvim"]
     :lazy true
@@ -46,28 +46,45 @@
                (map :n "<leader>hp" #(gs.preview_hunk_inline) "Preview hunk inline")
                (map :n "<leader>hP" #(gs.preview_hunk) "Preview hunk float")
                (map :n "<leader>hb" #(gs.blame_line) "Blame line")
-               (map :n "<leader>hd" #(gs.diffthis) "Diff vs index")
+               (map :n "<leader>hd" #(gs.diffthis) "Diff vs base")
                (map :n "<leader>hD" #(gs.diffthis "~1") "Diff vs ~1")
-               (map :n "<leader>hs" #(gs.stage_hunk) "Stage hunk")
-               (map :n "<leader>hr" #(gs.reset_hunk) "Reset hunk")
-               (map :n "<leader>hu" #(gs.undo_stage_hunk) "Undo stage hunk")
+               (map :n "<leader>hB" #(gs.reset_base false) "Reset diff base")
+               (map :n "<leader>hs" #(gs.stage_hunk) "Toggle hunk staging")
+               (map :n "<leader>hr" #(gs.reset_hunk) "Discard hunk")
+               (map :n "<leader>hu" #(gs.undo_stage_hunk) "Undo hunk staging")
                (map :n "<leader>hS" #(gs.stage_buffer) "Stage buffer")
-               (map :n "<leader>hR" #(gs.reset_buffer) "Reset buffer")
-               (map :x "<leader>hs" #(gs.stage_hunk [(vim.fn.line ".") (vim.fn.line "v")]) "Stage selection")
-               (map :x "<leader>hr" #(gs.reset_hunk [(vim.fn.line ".") (vim.fn.line "v")]) "Reset selection")))}))
+               (map :n "<leader>hU" #(gs.reset_buffer_index) "Unstage buffer")
+               (map :n "<leader>hR" #(gs.reset_buffer) "Discard buffer changes")
+               (map :n "<leader>gS" "<cmd>Gitsigns diff<cr>" "Gitsigns diff")
+               (map :x "<leader>hs" #(gs.stage_hunk [(vim.fn.line ".") (vim.fn.line "v")]) "Toggle selection staging")
+               (map :x "<leader>hr" #(gs.reset_hunk [(vim.fn.line ".") (vim.fn.line "v")]) "Discard selection")))}))
 
-;; 分支/提交级 diff: 工作区 vs 索引, 分支 vs 上游, 单文件历史
+;; Repository-aware history and diff commands keep their context per tab.
 (table.insert PKG (mt
     ["sindrets/diffview.nvim"]
     :lazy true
     :cmd ["DiffviewOpen" "DiffviewClose" "DiffviewFileHistory"
           "DiffviewToggleFiles" "DiffviewFocusFiles" "DiffviewRefresh"]
     :dependencies ["nvim-lua/plenary.nvim"]
-    :keys [(mt ["<leader>gd" "<cmd>DiffviewOpen<cr>"] :desc "Diff: 工作区 vs 索引")
-           (mt ["<leader>gD" "<cmd>DiffviewOpen origin/master...HEAD<cr>"] :desc "Diff: 分支 vs 上游")
-           (mt ["<leader>gh" "<cmd>DiffviewFileHistory %<cr>"] :desc "Diff: 当前文件历史")
-           (mt ["<leader>gH" "<cmd>DiffviewFileHistory<cr>"] :desc "Diff: 全仓库历史")
-           (mt ["<leader>gq" "<cmd>DiffviewClose<cr>"] :desc "Diff: 关闭")]))
+    :config #(call-at :git-review :setup)
+    :keys [(mt ["<leader>gr" #(call-at :git-review :select-repository)] :desc "Select Repository History")
+           (mt ["<leader>gd" #(call-at :git-review :diff)] :desc "Diff Workspace vs Index")
+           (mt ["<leader>gD" #(call-at :git-review :diff-upstream)] :desc "Diff Branch vs Upstream")
+           (mt ["<leader>gh" #(call-at :git-review :current-file-history)] :desc "Current File History")
+           (mt ["<leader>gH" #(call-at :git-review :current-repository-history)] :desc "Current Repository History")
+           (mt ["<leader>gq" #(call-at :git-review :close)] :desc "Close Diff and Return")]))
+
+;;;;;;;;;;;;;; workspaces ;;;;;;;;;;;;;;
+(table.insert PKG (mt
+    ["natecraddock/workspaces.nvim"]
+    :commit "55a1eb6f5b72e07ee8333898254e113e927180ca"
+    :lazy true
+    :event "VeryLazy"
+    :cmd ["WorkspacesAdd" "WorkspacesRemove" "WorkspacesRename"
+          "WorkspacesList" "WorkspacesOpen"]
+    :config #(call-at :workspace :setup)
+    :keys [(mt ["<leader>fw" #(call-at :workspace :pick-workspaces)] :desc "Workspaces")
+           (mt ["<leader>fW" "<cmd>WorkspacesAdd<cr>"] :desc "Add Workspace")]))
 
 ;;;;;;;;;;;;;; utils ;;;;;;;;;;;;;;
 (table.insert PKG (mt
@@ -92,8 +109,8 @@
         :picker {:enable true} :input {:enable true}}
     :keys [
         (mt ["<leader>fb" #(call-at :snacks.picker :buffers)] :desc "Buffers")
-        (mt ["<leader>ff" #(call-at :snacks.picker :files)] :desc "Files")
-        (mt ["<leader>fg" #(call-at :snacks.picker :grep)] :desc "Grep")
+        (mt ["<leader>ff" #(call-at :workspace :files)] :desc "Files")
+        (mt ["<leader>fg" #(call-at :workspace :grep)] :desc "Grep")
         (mt ["<leader>fr" #(call-at :snacks.picker :recent)] :desc "Recent")
         (mt ["<leader>fk" #(call-at :snacks.picker :keymaps)] :desc "Keymaps")
         (mt ["<leader>fh" #(call-at :snacks.picker :help)] :desc "Help")]))

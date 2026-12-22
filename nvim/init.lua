@@ -14,8 +14,9 @@ if vim.fn.filereadable(fennel_path) == 0 then
 
     local url = "https://fennel-lang.org/downloads/fennel-" .. fennel_version .. ".lua"
     print("Downloading Fennel compiler...")
-    local output = vim.fn.system({ "curl", "-L", url, "-o", fennel_temp_path })
+    local output = vim.fn.system({ "curl", "--fail", "-L", url, "-o", fennel_temp_path })
     if vim.v.shell_error ~= 0 then
+        vim.fn.delete(fennel_temp_path)
         vim.notify("Fennel download failed:\n" .. output, vim.log.levels.ERROR)
         return nil
     end

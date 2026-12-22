@@ -99,7 +99,7 @@
 (table.insert PKG (mt
     ["folke/which-key.nvim"]
     :optional true
-    :opts [(mt ["s"] :group "Surround")]))
+    :opts {:spec [(mt ["s"] :group "Surround")]}))
 
 (table.insert PKG (mt
     ["folke/snacks.nvim"]

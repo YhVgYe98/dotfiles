@@ -73,7 +73,7 @@
 (vim.keymap.set :n "gl" #(vim.diagnostic.open_float) {:desc "Show Diagnostic Float"})
 (vim.keymap.set :n "<leader>dl" #(vim.diagnostic.setloclist) {:desc "Diagnostic LocList"})
 (vim.keymap.set :n "<leader>dq" #(vim.diagnostic.setqflist) {:desc "Diagnostic QuickfixList"})
-(vim.keymap.set :n "<leader>lf" vim.lsp.buf.format {:desc "Format file"})
+(vim.keymap.set :n "<leader>lf" #(call-at :conform :format {:lsp_format "fallback"}) {:desc "Format file"})
 
 ;;;;;;;;;;;;;; LSP ;;;;;;;;;;;;;;
 (table.insert PKG (mt
@@ -104,14 +104,16 @@
                       (buf-map :n "gr" #(call-at :snacks.picker :lsp_references) "Goto References"))))})
 
 ;;;;;;;;;;;;;; LSP Toggle ;;;;;;;;;;;;;;
-;; 运行时手动切换 LSP: :LspToggle 停止/启动所有客户端; 内置 :LspStop/:LspStart 逐 buffer
+;; 运行时手动切换 LSP: :LspToggle 停止/启动所有客户端, 恢复覆盖全部已加载 buffer
 ;; 注意: 以 NVIM_NO_LSP=1 启动时服务器未 enable, :LspToggle 无法启动, 需去掉环境变量重启
 (vim.api.nvim_create_user_command "LspToggle"
   (fn []
     (if vim.g.lsp_disabled
         (do
           (set vim.g.lsp_disabled false)
-          (vim.cmd "LspStart")
+          (when (and lsp-enabled
+                     (= (vim.fn.exists "#nvim.lsp.enable#FileType") 1))
+            (vim.cmd "doautoall nvim.lsp.enable FileType"))
           (vim.notify "LSP: 已启动" vim.log.levels.INFO))
         (do
           (each [_ client (ipairs (vim.lsp.get_clients))]
@@ -163,7 +165,7 @@
 (table.insert PKG (mt
     ["L3MON4D3/LuaSnip"]
     :lazy true
-    :run "make install_jsregexp"))
+    :build "make install_jsregexp"))
 
 (table.insert PKG (mt
     ["hrsh7th/nvim-cmp"]
@@ -206,7 +208,7 @@
 (table.insert PKG (mt
     ["stevearc/conform.nvim"]
     :lazy true
-    :event ["BufWritePost" "BufReadPost"]
+    :event ["BufNewFile" "BufWritePost" "BufReadPost"]
     :init #(set vim.o.formatexpr "v:lua.require'conform'.formatexpr()")
     :cmd ["ConformInfo"]
     :opts_extend [:autoformat_fts]
@@ -227,9 +229,9 @@
 (table.insert PKG (mt
        ["mfussenegger/nvim-lint"]
        :lazy true
-       :event ["BufWritePost" "BufReadPost"]
+       :event ["BufNewFile" "BufWritePost" "BufReadPost"]
        :opts {
-           :events ["BufWritePost" "BufReadPost"]
+           :events ["BufNewFile" "BufWritePost" "BufReadPost"]
            :linters_by_ft {}
        }
        :config (lambda [_ opts]

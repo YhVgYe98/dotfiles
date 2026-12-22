@@ -27,7 +27,7 @@
     :lazy true
     :ft "python"
     :cmd "VenvSelect"
-    :keys [(mt ["<localleader>vs"] :ft "python" :desc "Select Python venv")]
+    :keys [(mt ["<localleader>vs" "<cmd>VenvSelect<cr>"] :ft "python" :desc "Select Python venv")]
     :opts {}))
 
 ;;;;;;;;;;;; Lualine ;;;;;;;;;;;;

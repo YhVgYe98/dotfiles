@@ -1,0 +1,314 @@
+-- nvim/test/config_spec.lua
+-- Run after the complete copied config with isolated XDG roots and NVIM_NO_LSP=1.
+
+local suite_ok, suite_err = xpcall(function()
+local pass, fail = 0, {}
+
+local function expect(cond, msg)
+  if not cond then error(msg or "expectation failed", 2) end
+end
+
+local function check(name, fn)
+  local ok, err = pcall(fn)
+  if ok then
+    pass = pass + 1
+    print("TEST OK: " .. name)
+  else
+    table.insert(fail, { name, tostring(err) })
+  end
+end
+
+local function contains(list, value)
+  return type(list) == "table" and vim.list_contains(list, value)
+end
+
+local function write_executable(path, lines)
+  vim.fn.writefile(lines, path)
+  expect(vim.uv.fs_chmod(path, 493), "chmod failed: " .. path)
+end
+
+local function read_all(path)
+  return vim.fn.filereadable(path) == 1 and table.concat(vim.fn.readfile(path), "\n") or ""
+end
+
+for _, name in ipairs({ "config", "data", "state", "cache" }) do
+  local env_name = "XDG_" .. name:upper() .. "_HOME"
+  local root = vim.env[env_name]
+  expect(root and root ~= "", env_name .. " isolation is required")
+  expect(vim.fn.stdpath(name):find(root, 1, true) == 1, name .. " escapes its isolated XDG root")
+end
+expect(vim.env.NVIM_NO_LSP == "1", "config_spec must run with NVIM_NO_LSP=1")
+expect(vim.env.NVIM_APPNAME == nil, "the parent NVIM_APPNAME must be unset")
+
+local lazy_config = require("lazy.core.config")
+local lazy_plugin = require("lazy.core.plugin")
+local fixture = vim.fn.tempname()
+vim.fn.mkdir(fixture, "p")
+local fakebin = fixture .. "/bin"
+vim.fn.mkdir(fakebin, "p")
+local original_path = vim.env.PATH
+
+check("R9/R15/R16: real lazy specs expose corrected fields", function()
+  local conform = lazy_config.plugins["conform.nvim"]
+  local lint = lazy_config.plugins["nvim-lint"]
+  local luasnip = lazy_config.plugins["LuaSnip"]
+  local which_key = lazy_config.plugins["which-key.nvim"]
+  expect(conform and lint and luasnip and which_key, "required real lazy plugins are missing")
+  local lint_opts = lazy_plugin.values(lint, "opts", false)
+  for _, event in ipairs({ "BufNewFile", "BufWritePost", "BufReadPost" }) do
+    expect(contains(conform.event, event), "conform lazy event missing " .. event)
+    expect(contains(lint.event, event), "nvim-lint lazy event missing " .. event)
+    expect(contains(lint_opts.events, event), "nvim-lint opts.events missing " .. event)
+  end
+  expect(luasnip.build == "make install_jsregexp", "LuaSnip build was not recognized by lazy")
+  expect(luasnip.run == nil, "LuaSnip still uses the invalid run field")
+  local which_key_opts = lazy_plugin.values(which_key, "opts", false)
+  local spec = which_key_opts.spec
+  expect(type(spec) == "table" and #spec == 1, "which-key opts.spec is missing")
+  expect(spec[1][1] == "s" and spec[1].group == "Surround", "which-key Surround group mismatch")
+end)
+
+check("R14: merged tree-sitter config includes the tsx parser", function()
+  local plugin = lazy_config.plugins["tree-sitter-manager.nvim"]
+  local opts = plugin and lazy_plugin.values(plugin, "opts", false)
+  expect(opts and contains(opts.ensure_installed, "tsx"), "tsx is absent from merged lazy opts")
+end)
+
+check("R11: lazy creates an executable Python venv key with English desc", function()
+  local file = fixture .. "/new_config_spec.py"
+  vim.cmd("edit " .. vim.fn.fnameescape(file))
+  expect(vim.bo.filetype == "python", "Python filetype did not activate")
+  local map
+  expect(vim.wait(5000, function()
+    map = vim.fn.maparg("\\vs", "n", false, true)
+    return not vim.tbl_isempty(map)
+  end, 20) == true, "lazy did not create the venv mapping")
+  expect(map.rhs == "<cmd>VenvSelect<cr>", "venv rhs mismatch: " .. tostring(map.rhs))
+  expect(map.desc == "Select Python venv", "venv desc mismatch: " .. tostring(map.desc))
+  expect(vim.fn.exists(":VenvSelect") == 2, "VenvSelect command is unavailable")
+  vim.cmd("bwipeout!")
+end)
+
+vim.env.CONFIG_SPEC_LOG = fixture .. "/cli.log"
+write_executable(fakebin .. "/gofumpt", {
+  "#!/bin/sh",
+  "printf 'gofumpt' >> \"$CONFIG_SPEC_LOG\"",
+  "printf ' %s' \"$@\" >> \"$CONFIG_SPEC_LOG\"",
+  "printf '\\n' >> \"$CONFIG_SPEC_LOG\"",
+  "IFS= read -r first_line || exit 64",
+  "[ \"$first_line\" = 'package main' ] || exit 65",
+  "printf 'package main\\n\\nfunc main() {}\\n'",
+})
+write_executable(fakebin .. "/golangci-lint", {
+  "#!/bin/sh",
+  "printf 'golangci-lint' >> \"$CONFIG_SPEC_LOG\"",
+  "printf ' %s' \"$@\" >> \"$CONFIG_SPEC_LOG\"",
+  "printf '\\n' >> \"$CONFIG_SPEC_LOG\"",
+  "printf '{\"Issues\":[]}\\n'",
+})
+
+check("R9: the first save formats and lints a new Go file through fake CLIs", function()
+  vim.env.PATH = fakebin .. ":" .. original_path
+  local file = fixture .. "/first_save.go"
+  expect(vim.uv.fs_stat(file) == nil, "new-file fixture already exists")
+  vim.cmd("edit " .. vim.fn.fnameescape(file))
+  expect(vim.bo.filetype == "go", "Go filetype did not activate")
+  vim.api.nvim_buf_set_lines(0, 0, -1, true, { "package main" })
+  vim.cmd.write()
+  expect(vim.fn.filereadable(file) == 1, "first save did not create the Go file")
+  expect(vim.wait(10000, function()
+    local log = read_all(vim.env.CONFIG_SPEC_LOG)
+    return log:find("gofumpt", 1, true) ~= nil and log:find("golangci-lint run", 1, true) ~= nil
+  end, 50) == true, "first-save formatter/linter calls missing: " .. read_all(vim.env.CONFIG_SPEC_LOG))
+  local log = read_all(vim.env.CONFIG_SPEC_LOG)
+  expect(select(2, log:gsub("gofumpt", "")) == 1, "gofumpt did not run exactly once: " .. log)
+  expect(select(2, log:gsub("golangci%-lint run", "")) == 1, "golangci-lint run did not execute exactly once: " .. log)
+  expect(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, true), "\n"):find("func main", 1, true),
+    "fake formatter output was not applied")
+  vim.cmd("bwipeout!")
+end)
+vim.env.PATH = original_path
+
+check("R12: <leader>lf calls Conform with LSP fallback", function()
+  local conform = require("conform")
+  local original_format = conform.format
+  local captured, argument_count
+  conform.format = function(opts)
+    argument_count = select("#", opts)
+    captured = opts
+  end
+  local map = vim.fn.maparg(" lf", "n", false, true)
+  expect(type(map.callback) == "function", "<leader>lf has no Lua callback")
+  local ok, err = pcall(map.callback)
+  conform.format = original_format
+  expect(ok, tostring(err))
+  expect(argument_count == 1 and type(captured) == "table", "Conform format argument mismatch")
+  expect(captured.lsp_format == "fallback" and captured.timeout_ms == nil, "Conform options mismatch: " .. vim.inspect(captured))
+end)
+
+check("R10: failed curl uses --fail and never leaves a Fennel cache", function()
+  local argv_log = fixture .. "/curl.argv"
+  write_executable(fakebin .. "/curl", {
+    "#!/bin/sh",
+    "out=",
+    "while [ \"$#\" -gt 0 ]; do",
+    "  printf '%s\\n' \"$1\" >> \"$CONFIG_SPEC_CURL_ARGV\"",
+    "  if [ \"$1\" = -o ]; then shift; out=\"$1\"; fi",
+    "  shift",
+    "done",
+    "printf 'not valid fennel\\n' > \"$out\"",
+    "exit 22",
+  })
+  local child_root = fixture .. "/failed-download"
+  vim.fn.mkdir(child_root, "p")
+  local env = vim.fn.environ()
+  env.NVIM_APPNAME = nil
+  env.NVIM_NO_LSP = "1"
+  env.PATH = fakebin .. ":" .. original_path
+  env.XDG_DATA_HOME = child_root .. "/data"
+  env.XDG_STATE_HOME = child_root .. "/state"
+  env.XDG_CACHE_HOME = child_root .. "/cache"
+  env.CONFIG_SPEC_CURL_ARGV = argv_log
+  local verify = [[local cache = vim.fn.stdpath("cache") .. "/fennel-1.6.1.lua"
+local data = vim.fn.stdpath("data") .. "/fennel-1.6.1.lua"
+assert(vim.uv.fs_stat(cache) == nil, "failed curl left temp Fennel: " .. cache)
+assert(vim.uv.fs_stat(data) == nil, "failed curl created negative Fennel cache: " .. data)
+print("DOWNLOAD_CLEANUP_OK")]]
+  local result = vim.system({
+    vim.v.progpath, "--headless", "-u", vim.fn.stdpath("config") .. "/init.lua",
+    "-c", "lua " .. verify, "-c", "qa!",
+  }, { env = env, text = true, timeout = 30000 }):wait()
+  expect(result.code == 0, "curl child failed: " .. vim.inspect(result))
+  expect((result.stdout .. result.stderr):find("DOWNLOAD_CLEANUP_OK", 1, true), "cleanup assertion did not run")
+  local argv = vim.fn.filereadable(argv_log) == 1 and vim.fn.readfile(argv_log) or {}
+  expect(vim.list_contains(argv, "--fail"), "curl argv lacks --fail: " .. vim.inspect(argv))
+  expect(vim.list_contains(argv, "-L") and vim.list_contains(argv, "-o"), "curl download argv changed unexpectedly")
+end)
+
+check("R13: NO_LSP restore never bypasses the startup disable guard", function()
+  local original_cmd = vim.cmd
+  local original_start = vim.lsp.start
+  local config_name = "config_spec_no_lsp"
+  local filetype = "config_spec_no_lsp_ft"
+  local resume_calls = 0
+  local start_calls = 0
+  vim.lsp.config(config_name, {
+    cmd = function() error("NO_LSP fake server must not spawn") end,
+    filetypes = { filetype },
+  })
+  vim.lsp.start = function()
+    start_calls = start_calls + 1
+  end
+  local ok, err = pcall(function()
+    for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+      expect(vim.bo[bufnr].filetype ~= filetype, "temporary LSP unexpectedly matches buffer " .. bufnr)
+    end
+    vim.lsp.enable(config_name)
+    expect(vim.fn.exists("#nvim.lsp.enable#FileType") == 1, "test did not create the real enable autocmd")
+    expect(start_calls == 0, "unmatched LSP config started during enable")
+    vim.cmd = function(command, ...)
+      if command == "doautoall nvim.lsp.enable FileType" then resume_calls = resume_calls + 1 end
+      return original_cmd(command, ...)
+    end
+    vim.g.lsp_disabled = true
+    original_cmd("LspToggle")
+    expect(start_calls == 0 and resume_calls == 0, "disabled LSP attempted to resume")
+    expect(vim.g.lsp_disabled == false, "LspToggle did not clear the stop state")
+
+    -- Negative control: an unguarded resume would be observed by this active probe.
+    vim.cmd("doautoall nvim.lsp.enable FileType")
+    expect(resume_calls == 1, "active enable autocmd was not observable")
+    expect(start_calls == 0, "unmatched LSP config started during the negative control")
+  end)
+  vim.cmd = original_cmd
+  vim.lsp.start = original_start
+  vim.lsp.enable(config_name, false)
+  expect(ok, tostring(err))
+  expect(not vim.lsp.is_enabled(config_name), "temporary LSP enable state was not cleaned")
+end)
+
+check("R13: global stop and resume cover every loaded matching buffer", function()
+  local actual_utils = package.loaded.utils
+  local actual_core = package.loaded["plugins.core"]
+  package.loaded.utils = vim.tbl_extend("force", {}, actual_utils, { ["lsp-enabled"] = true })
+  package.loaded["plugins.core"] = nil
+  require("plugins.core")
+
+  local original_get_clients = vim.lsp.get_clients
+  local stopped = {}
+  vim.lsp.get_clients = function()
+    return {
+      { stop = function() table.insert(stopped, "first") end },
+      { stop = function() table.insert(stopped, "second") end },
+    }
+  end
+  vim.g.lsp_disabled = false
+  vim.cmd("LspToggle")
+  vim.lsp.get_clients = original_get_clients
+  expect(vim.g.lsp_disabled == true and #stopped == 2, "LspToggle no longer stops all clients")
+
+  local original_start = vim.lsp.start
+  local starts = {}
+  vim.lsp.start = function(_, opts)
+    table.insert(starts, opts.bufnr)
+    return nil
+  end
+  vim.lsp.config("config_toggle_spec", {
+    cmd = function() error("fake server must not spawn") end,
+    filetypes = { "configtoggle" },
+  })
+  vim.lsp.enable("config_toggle_spec")
+  local buffers = {}
+  for _, name in ipairs({ "first.toggle", "second.toggle" }) do
+    local bufnr = vim.fn.bufadd(fixture .. "/" .. name)
+    vim.fn.bufload(bufnr)
+    vim.bo[bufnr].filetype = "configtoggle"
+    table.insert(buffers, bufnr)
+  end
+  starts = {}
+  vim.cmd("LspToggle")
+  vim.lsp.start = original_start
+  vim.lsp.enable("config_toggle_spec", false)
+  expect(vim.g.lsp_disabled == false, "LspToggle did not clear the global stop state")
+  for _, bufnr in ipairs(buffers) do
+    expect(vim.list_contains(starts, bufnr), "resume skipped loaded buffer " .. bufnr .. ": " .. vim.inspect(starts))
+  end
+  for _, bufnr in ipairs(buffers) do vim.cmd("bwipeout! " .. bufnr) end
+  package.loaded.utils = actual_utils
+  package.loaded["plugins.core"] = actual_core
+end)
+
+check("R14: the real TSX parser parses typescriptreact syntax", function()
+  expect(vim.treesitter.language.get_lang("typescriptreact") == "tsx", "typescriptreact does not select tsx")
+  local function tsx_loaded()
+    local ok, loaded = pcall(vim.treesitter.language.add, "tsx")
+    return ok and loaded == true
+  end
+  local installed = vim.wait(120000, function()
+    return tsx_loaded()
+  end, 100)
+  if installed ~= true then vim.cmd("TSInstallSync tsx") end
+  local ok, loaded, err = pcall(vim.treesitter.language.add, "tsx")
+  expect(ok and loaded == true, "real TSX parser is unavailable: " .. tostring(err or loaded))
+  local parser = vim.treesitter.get_string_parser("const node: JSX.Element = <section id=\"ok\">text</section>;", "tsx")
+  local trees = parser:parse()
+  expect(type(trees) == "table" and #trees > 0, "TSX parser returned no tree")
+  local root = trees[1]:root()
+  expect(root:type() == "program" and root:child_count() > 0, "TSX syntax tree is empty")
+  expect(root:sexpr():find("jsx_element", 1, true), "TSX tree contains no jsx_element")
+end)
+
+vim.fn.delete(fixture, "rf")
+if #fail == 0 then
+  print(("TEST PASS: %d checks"):format(pass))
+else
+  for _, item in ipairs(fail) do io.stderr:write(("TEST FAIL: %s — %s\n"):format(item[1], item[2])) end
+  print(("TEST FAIL: %d/%d checks failed"):format(#fail, pass + #fail))
+  vim.cmd("cq")
+end
+end, debug.traceback)
+
+if not suite_ok then
+  io.stderr:write(("TEST ERROR: config suite aborted: %s\n"):format(tostring(suite_err)))
+  vim.cmd("cq")
+end

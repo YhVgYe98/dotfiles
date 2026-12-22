@@ -463,6 +463,10 @@ check('closing review with a deleted origin does not create a replacement tab', 
   local origin = vim.api.nvim_get_current_tabpage()
   review['current-repository-history']()
   local view = wait_review(origin)
+  local history_loaded = vim.wait(5000, function()
+    return not view.panel.updating and #view.panel.entries > 0 and view.cur_entry and view.cur_entry.opened
+  end, 50)
+  expect(history_loaded == true, 'deleted-origin history panel did not finish loading')
   local before = #vim.api.nvim_list_tabpages()
   vim.api.nvim_set_current_tabpage(origin)
   vim.cmd.tabclose()

@@ -8,11 +8,11 @@
 (local PKG {})
 
 ;;;;;;;;;; treesitter ;;;;;;;;;;;;;;
-;; javascript/typescript parser 覆盖 .js/.jsx/.ts/.tsx 四种 filetype
+;; javascript/typescript/tsx parser 覆盖 .js/.jsx/.ts/.tsx 四种 filetype
 (table.insert PKG (mt
     ["romus204/tree-sitter-manager.nvim"]
     :optional true
-    :opts {:ensure_installed ["javascript" "typescript"]}))
+    :opts {:ensure_installed ["javascript" "typescript" "tsx"]}))
 
 ;;;;;;;;;; lsp ;;;;;;;;;;;;;;
 ;; ts_ls: typescript-language-server; eslint: ESLint 的 LSP 服务器 (mason 包名 eslint-lsp)

@@ -168,22 +168,26 @@ body line
 
 1. 状态机 parse buffer,识别每个 begin/end 包裹的块和注释对之外的 orphan 文本
 2. 与渲染时记录的元数据对账:`replace`(内容变化)、`delete`(块缺失或全空)、`move`(src 改变)、`append`(orphan 新 task)
-3. 按源文件分组,每个文件:
-   - mtime 检测:自渲染后变了 → 整文件跳过 + 警告
-   - 该文件已在某个 nvim buffer 中打开且 modified → 整文件跳过 + 警告
-   - 否则按 start_lnum 降序应用 replace/delete,append 在文件尾(空行分隔)
+3. 按源文件分组，统一预检所有文件：
+   - mtime 使用纳秒精度，replace/delete 的原始块必须逐行匹配
+   - `scan_dirs` 和 `capture_file` 先归一为绝对路径，再与 nvim buffer 名对账
+   - 源文件按二进制读取，只把 CRLF 转为 LF，独立 `\r` 保留；loaded `fileformat=dos` 由 `:write` 保持
+   - move 目标不存在、已加载 buffer 已 modified 或其内容与磁盘不一致时，整次写回中止
+   - 任一已知冲突都会中止整次写回，一个文件也不写入，并保留 bulk 的 modified 内容
 4. orphan 新 task 追加到 `capture_file`(不存在则自动创建)
-5. 重新 collect + 重新渲染 buffer,反映最新状态
-6. set nomodified
+5. 所有预检通过后，按 start_lnum 降序应用 replace/delete，append 在文件尾（空行分隔）
+   - 如果没有任何文件写入成功，保留 bulk 和 modified，修复失败原因后可在原 bulk 重试
+   - 如果有文件写入成功后另一文件失败，通知已写入文件清单，原 bulk 禁止重试，防止 append 重放
+   - 部分写入后必须人工核对文件状态，再明确选择丢弃并重新 open；不得在原 bulk 中自动续做
+6. 全部写入成功后重新 collect + 重新渲染 buffer，反映最新状态并 set nomodified
 
 ### 边界情况
 
 - **幂等 :w** — 无修改 → 全 skip,无 IO
-- **malformed 块**(缺 begin 或 end 注释)→ 该块跳过 + 警告,不写回也不删除
-- **重复 id** → 取首块,其余跳过 + 警告
-- **未知 id**(用户改了注释里的 id)→ 跳过 + 警告
-- **重开 `:MdAgenda` 时 bulk buffer 已 modified** → 询问 保存/丢弃/取消
-- **filtered-out 状态的 task**(如 todos view 里的 done task)不在 buffer 中,`:w` 时不会被误删——元数据只记录本次渲染进 buffer 的块
+- **malformed 块**(缺 begin 或 end 注释)→ 整次写回中止，不删除源任务也不产生 orphan capture
+- **重复 id / 未知 id** → 整次写回中止，保留原 bulk 和 modified
+- **重开 `:MdAgenda` 时 bulk buffer 已 modified** → 询问 保存/丢弃/取消；保存失败不关闭原 buffer
+- **filtered-out 状态的 task**(如 todos view 里的 done task) 不在 buffer 中，`:w` 时不会被误删——元数据只记录本次渲染进 buffer 的块
 
 ## API
 

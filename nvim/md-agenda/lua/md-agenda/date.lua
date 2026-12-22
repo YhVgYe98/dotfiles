@@ -3,16 +3,24 @@ local M = {}
 
 -- 单点 ISO 8601: "YYYY-MM-DD" 或 "YYYY-MM-DDThh:mm:ss"
 -- 成功返回原串,失败返回 nil
-local DATE_PAT = "^%d%d%d%d%-%d%d%-%d%d$"
-local DATETIME_PAT = "^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d$"
-
 --- 校验单点时间戳字符串。
 --- @param s string
 --- @return string|nil  合法则返回原串,非法返回 nil
 function M.parse_point(s)
   if type(s) ~= "string" then return nil end
-  if s:match(DATE_PAT) or s:match(DATETIME_PAT) then return s end
-  return nil
+  local y, m, d = s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+  local hh, mm, ss
+  if not y then
+    y, m, d, hh, mm, ss = s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)$")
+  end
+  if not y then return nil end
+  y, m, d = tonumber(y), tonumber(m), tonumber(d)
+  if m < 1 or m > 12 or d < 1 or d > M.days_in_month(y, m) then return nil end
+  if hh then
+    hh, mm, ss = tonumber(hh), tonumber(mm), tonumber(ss)
+    if hh > 23 or mm > 59 or ss > 59 then return nil end
+  end
+  return s
 end
 
 --- 解析 ts 内容(不含外层 []),返回 when 结构或 nil。

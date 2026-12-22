@@ -125,13 +125,16 @@ function M.resolve_target_file()
   local cfg = config.get()
   local tmpl = cfg.capture_file or "~/notes/journal/%Y-%m-%d.md"
   local expanded = os.date(tmpl)
-  return vim.fn.expand(expanded)
+  return vim.fn.fnamemodify(vim.fn.expand(expanded), ":p")
 end
 
 --- 执行 task 插入:选模板 → 渲染 → 在当前 buffer 光标行上方插入 → 定位光标。
 --- 不打开目标文件、不写盘;若在 bulk buffer 的 orphan 区插入, :w 时由 bulk_edit 路由到 capture_file。
 --- 在普通 .md 文件中插入则由用户 :w 保存;在代码 buffer 中插入需用户自负责(md-agenda 不扫非 .md)。
 function M.task()
+  local origin_buf = vim.api.nvim_get_current_buf()
+  local origin_win = vim.api.nvim_get_current_win()
+  local origin_row = vim.api.nvim_win_get_cursor(origin_win)[1]
   local cfg = config.get()
   local templates = cfg.templates or {}
   if not next(templates) then
@@ -146,10 +149,15 @@ function M.task()
 
   ui.pick_template(templates, function(_key, tpl)
     M.render(tpl.template, function(text, cursor)
+      if not vim.api.nvim_buf_is_valid(origin_buf) or not vim.api.nvim_win_is_valid(origin_win)
+        or not vim.bo[origin_buf].modifiable then
+        vim.notify("md-agenda: 原始 buffer 或 window 已失效,取消 task 插入", vim.log.levels.WARN)
+        return
+      end
+
       -- 在光标行上方插入 text 的多行
       local lines = vim.split(text, "\n", { plain = true })
-      local row = vim.api.nvim_win_get_cursor(0)[1]  -- 1-based
-      vim.api.nvim_buf_set_lines(0, row - 1, row - 1, false, lines)
+      vim.api.nvim_buf_set_lines(origin_buf, origin_row - 1, origin_row - 1, false, lines)
 
       -- 计算 %? 在新插入文本中的行/列偏移
       local row_off, col = 0, 0
@@ -158,12 +166,18 @@ function M.task()
         for _ in before:gmatch("\n") do row_off = row_off + 1 end
         col = #before:match("([^\n]*)$")
       end
-      local new_row = row + row_off  -- 插入后 %? 所在行(1-based)
-      vim.api.nvim_win_set_cursor(0, { new_row, col })
+      local new_row = origin_row + row_off  -- 插入后 %? 所在行(1-based)
+      if vim.api.nvim_win_get_buf(origin_win) == origin_buf then
+        vim.api.nvim_win_set_cursor(origin_win, { new_row, col })
+      end
+
+      if vim.api.nvim_get_current_win() ~= origin_win
+        or vim.api.nvim_win_get_buf(origin_win) ~= origin_buf then return end
 
       -- 行尾(col >= 行长)用 startinsert! (A 语义, 行尾 append);
       -- 否则 startinsert (i 语义, 字符前插入)。避免 nvim 把行尾 col clamp 到最后字符。
-      local line_len = #vim.api.nvim_get_current_line()
+      local inserted = vim.api.nvim_buf_get_lines(origin_buf, new_row - 1, new_row, false)[1] or ""
+      local line_len = #inserted
       if col >= line_len then
         vim.cmd("startinsert!")
       else

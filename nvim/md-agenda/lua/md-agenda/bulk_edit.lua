@@ -6,6 +6,7 @@ local M = {}
 local agenda = require("md-agenda.agenda")
 local parse = require("md-agenda.parse")
 local capture = require("md-agenda.capture")
+local scan = require("md-agenda.scan")
 
 -- 注释格式: <!-- md-agenda:begin id=N src=PATH --> ... <!-- md-agenda:end -->
 local BEGIN_FMT = "<!-- md-agenda:begin id=%d src=%s -->"
@@ -19,6 +20,7 @@ local state = {
   filter = " ",
   meta = {},    -- id -> {file, start_lnum, end_lnum, orig_lines}
   mtimes = {},  -- file -> mtime at collect
+  partial_writes = {}, -- files successfully written before the last partial failure
   next_id = 1,
 }
 
@@ -40,6 +42,15 @@ local function lines_equal(a, b)
     if a[i] ~= b[i] then return false end
   end
   return true
+end
+
+local function get_mtime(file)
+  local stat = vim.uv.fs_stat(file)
+  return stat and vim.deepcopy(stat.mtime) or nil
+end
+
+local function same_mtime(a, b)
+  return a ~= nil and b ~= nil and a.sec == b.sec and a.nsec == b.nsec
 end
 
 -- 按文件分组 items,同文件内按 lnum 升序
@@ -71,6 +82,7 @@ local function parse_buffer(buf)
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local blocks = {}
   local orphans = {}
+  local errors = {}
   local cur = nil
   for i = 1, #lines do
     local line = lines[i]
@@ -85,6 +97,8 @@ local function parse_buffer(buf)
       if cur then
         table.insert(blocks, cur)
         cur = nil
+      else
+        table.insert(errors, "孤立 end 注释")
       end
     else
       if cur then
@@ -98,7 +112,7 @@ local function parse_buffer(buf)
     cur.malformed = true
     table.insert(blocks, cur)
   end
-  return blocks, orphans
+  return blocks, orphans, errors
 end
 
 -- 从 orphan 行流提取新 task 块
@@ -129,6 +143,7 @@ local function render(buf, items)
   local lines = {}
   state.meta = {}
   state.mtimes = {}
+  state.partial_writes = {}
   state.next_id = 1
 
   local by_file = group_by_file(items)
@@ -137,7 +152,7 @@ local function render(buf, items)
   table.sort(files)
 
   for _, file in ipairs(files) do
-    state.mtimes[file] = vim.fn.getftime(file)
+    state.mtimes[file] = get_mtime(file)
     for _, it in ipairs(by_file[file]) do
       local id = state.next_id
       state.next_id = state.next_id + 1
@@ -161,52 +176,66 @@ end
 
 -- ========== writeback ==========
 
--- 对单个文件应用 ops,replaces/deletes 按 start_lnum 降序,appends 在文件尾
--- 返回 ok, err
-local function apply_ops_to_file(file, file_ops)
-  -- mtime check
-  if state.mtimes[file] and vim.fn.getftime(file) ~= state.mtimes[file] then
-    return false, "mtime changed"
+local function prepare_write_plan(file, file_ops)
+  local stat = vim.uv.fs_stat(file)
+  local expected_mtime = state.mtimes[file]
+  if expected_mtime and (not stat or not same_mtime(vim.deepcopy(stat.mtime), expected_mtime)) then
+    return nil, "mtime changed"
   end
 
   local loaded_buf = find_loaded_buf(file)
   if loaded_buf and vim.bo[loaded_buf].modified then
-    return false, "loaded and modified in nvim"
+    return nil, "loaded and modified in nvim"
   end
 
-  local cur_lines
-  if loaded_buf then
-    cur_lines = vim.api.nvim_buf_get_lines(loaded_buf, 0, -1, false)
-  else
-    local f = io.open(file, "r")
-    if not f then
-      -- 文件不存在:若有 replace/delete op 则失败,只有 append 则从空开始(创建)
-      if #file_ops.replaces > 0 or #file_ops.deletes > 0 then
-        return false, "file not found with replace/delete ops"
-      end
-      cur_lines = {}
-      -- 确保父目录存在
-      local dir = vim.fn.fnamemodify(file, ":h")
-      if vim.fn.isdirectory(dir) == 0 then
-        vim.fn.mkdir(dir, "p")
-      end
-    else
-      cur_lines = {}
-      for l in f:lines() do table.insert(cur_lines, l) end
-      f:close()
+  local loaded_lines = loaded_buf and vim.api.nvim_buf_get_lines(loaded_buf, 0, -1, false) or nil
+  local cur_lines = scan.read_lines(file)
+  if not cur_lines then
+    -- 文件不存在:若有 replace/delete op 则失败,只有 append 则从空开始(创建)
+    if #file_ops.replaces > 0 or #file_ops.deletes > 0 then
+      return nil, "file not found with replace/delete ops"
     end
+    cur_lines = {}
+  end
+  -- 0-byte 文件在 nvim 中是一个空行,只豁免这两种空表示。
+  local equivalent_empty = loaded_lines and #cur_lines == 0
+    and #loaded_lines == 1 and loaded_lines[1] == ""
+  if loaded_lines and not equivalent_empty and not lines_equal(loaded_lines, cur_lines) then
+    return nil, "loaded buffer differs from file"
   end
 
   -- 合并 replace/delete,降序处理(后续块行号不受前面 op 影响)
   local all = {}
   for _, r in ipairs(file_ops.replaces) do
-    table.insert(all, { type = "replace", start_lnum = r.start_lnum, end_lnum = r.end_lnum, new_lines = r.new_lines })
+    table.insert(all, {
+      type = "replace",
+      start_lnum = r.start_lnum,
+      end_lnum = r.end_lnum,
+      new_lines = r.new_lines,
+      orig_lines = r.orig_lines,
+    })
   end
   for _, d in ipairs(file_ops.deletes) do
-    table.insert(all, { type = "delete", start_lnum = d.start_lnum, end_lnum = d.end_lnum })
+    table.insert(all, {
+      type = "delete",
+      start_lnum = d.start_lnum,
+      end_lnum = d.end_lnum,
+      orig_lines = d.orig_lines,
+    })
   end
   table.sort(all, function(a, b) return a.start_lnum > b.start_lnum end)
 
+  for _, op in ipairs(all) do
+    local current = {}
+    for i = op.start_lnum, op.end_lnum do
+      table.insert(current, cur_lines[i])
+    end
+    if not lines_equal(current, op.orig_lines or {}) then
+      return nil, ("original block changed at lines %d-%d"):format(op.start_lnum, op.end_lnum)
+    end
+  end
+
+  local new_lines = vim.deepcopy(cur_lines)
   for _, op in ipairs(all) do
     local s, e = op.start_lnum, op.end_lnum
     local remove_count = e - s + 1
@@ -215,76 +244,122 @@ local function apply_ops_to_file(file, file_ops)
       local extra = 0
       if cur_lines[e + 1] == "" then extra = 1 end
       for _ = 1, remove_count + extra do
-        table.remove(cur_lines, s)
+        table.remove(new_lines, s)
       end
     else
       for _ = 1, remove_count do
-        table.remove(cur_lines, s)
+        table.remove(new_lines, s)
       end
       for i, l in ipairs(op.new_lines) do
-        table.insert(cur_lines, s + i - 1, l)
+        table.insert(new_lines, s + i - 1, l)
       end
     end
   end
 
   -- appends:文件尾,空行分隔(空文件首块不加分隔) + 尾空行
   if #file_ops.appends > 0 then
-    while #cur_lines > 0 and cur_lines[#cur_lines] == "" do
-      table.remove(cur_lines)
+    while #new_lines > 0 and new_lines[#new_lines] == "" do
+      table.remove(new_lines)
     end
     for _, app in ipairs(file_ops.appends) do
-      if #cur_lines > 0 then
-        table.insert(cur_lines, "")
+      if #new_lines > 0 then
+        table.insert(new_lines, "")
       end
       for _, l in ipairs(app) do
-        table.insert(cur_lines, l)
+        table.insert(new_lines, l)
       end
     end
-    table.insert(cur_lines, "")
+    table.insert(new_lines, "")
   end
 
-  if loaded_buf then
-    vim.api.nvim_buf_set_lines(loaded_buf, 0, -1, false, cur_lines)
-    local ok, err = pcall(vim.api.nvim_buf_call, loaded_buf, function()
+  return {
+    file = file,
+    loaded_buf = loaded_buf,
+    cur_lines = cur_lines,
+    new_lines = new_lines,
+  }
+end
+
+local function write_plan(plan)
+  if plan.loaded_buf then
+    local set_ok, set_err = pcall(vim.api.nvim_buf_set_lines,
+      plan.loaded_buf, 0, -1, false, plan.new_lines)
+    if not set_ok then return false, "buffer update failed: " .. tostring(set_err) end
+    local ok, err = pcall(vim.api.nvim_buf_call, plan.loaded_buf, function()
       vim.cmd("noautocmd write")
     end)
-    if not ok then return false, "write failed: " .. tostring(err) end
+    if not ok then
+      pcall(vim.api.nvim_buf_set_lines, plan.loaded_buf, 0, -1, false, plan.cur_lines)
+      pcall(function() vim.bo[plan.loaded_buf].modified = false end)
+      return false, "write failed: " .. tostring(err)
+    end
   else
-    local ok, err = pcall(vim.fn.writefile, cur_lines, file)
-    if not ok then return false, "write failed: " .. tostring(err) end
+    local dir = vim.fn.fnamemodify(plan.file, ":h")
+    if vim.fn.isdirectory(dir) == 0 then
+      local ok, result = pcall(vim.fn.mkdir, dir, "p")
+      if not ok or result ~= 1 then return false, "mkdir failed: " .. tostring(result) end
+    end
+    local ok, result = pcall(vim.fn.writefile, plan.new_lines, plan.file)
+    if not ok or result ~= 0 then return false, "write failed: " .. tostring(result) end
   end
-  state.mtimes[file] = vim.fn.getftime(file)
+  state.mtimes[plan.file] = get_mtime(plan.file)
   return true
 end
 
---- 写回当前 bulk buffer:parse → diff → 逐文件 apply → 重新渲染。
+--- 写回当前 bulk buffer:parse → diff → 所有文件预检 → 写入 → 重新渲染。
+--- @return boolean  仅在全部预检和写入成功且已重新渲染后返回 true。
 function M.writeback(buf)
   if buf ~= state.buf then
     vim.notify("md-agenda: buffer 状态不一致", vim.log.levels.ERROR)
-    return
+    return false
   end
 
-  local blocks, orphans = parse_buffer(buf)
+  if #state.partial_writes > 0 then
+    local msg = "md-agenda: 上次写回已部分成功,此 bulk 禁止重试;已写入文件: "
+      .. table.concat(state.partial_writes, ", ") .. ";请人工核对后明确丢弃并重新 open"
+    vim.notify(msg, vim.log.levels.ERROR)
+    return false
+  end
+
+  local blocks, orphans, validation_errors = parse_buffer(buf)
   local ops = {}  -- file -> { replaces={}, deletes={}, appends={} }
   local seen = {}
 
   for _, blk in ipairs(blocks) do
     if seen[blk.id] then
-      vim.notify(("md-agenda: 重复 id=%s,取首块"):format(blk.id), vim.log.levels.WARN)
-      goto continue
+      table.insert(validation_errors, ("重复 id=%s"):format(blk.id))
     end
     seen[blk.id] = true
 
     if blk.malformed then
-      vim.notify(("md-agenda: 块 id=%s 缺 end 注释,跳过"):format(blk.id), vim.log.levels.WARN)
-      goto continue
+      table.insert(validation_errors, ("块 id=%s 缺 end 注释"):format(blk.id))
     end
     local meta = state.meta[blk.id]
     if not meta then
-      vim.notify(("md-agenda: 未知 id=%s,跳过"):format(blk.id), vim.log.levels.WARN)
-      goto continue
+      table.insert(validation_errors, ("未知 id=%s"):format(blk.id))
     end
+  end
 
+  if #validation_errors > 0 then
+    vim.notify("md-agenda: 写回中止: " .. table.concat(validation_errors, "; "), vim.log.levels.ERROR)
+    return false
+  end
+
+  local function file_ops(file)
+    ops[file] = ops[file] or { replaces = {}, deletes = {}, appends = {} }
+    return ops[file]
+  end
+
+  local function delete_op(meta)
+    return {
+      start_lnum = meta.start_lnum,
+      end_lnum = meta.end_lnum,
+      orig_lines = meta.orig_lines,
+    }
+  end
+
+  for _, blk in ipairs(blocks) do
+    local meta = state.meta[blk.id]
     local all_empty = true
     for _, l in ipairs(blk.new_lines) do
       if l ~= "" then all_empty = false; break end
@@ -293,32 +368,30 @@ function M.writeback(buf)
     if blk.src ~= meta.file then
       -- 移动语义:从原文件删 + 追加到新文件
       if vim.fn.filereadable(blk.src) ~= 1 then
-        vim.notify(("md-agenda: 移动目标不存在 %s,跳过 id=%s"):format(blk.src, blk.id), vim.log.levels.WARN)
-        goto continue
+        vim.notify(("md-agenda: 移动目标不存在 %s,写回中止 id=%s"):format(blk.src, blk.id), vim.log.levels.ERROR)
+        return false
       end
-      ops[meta.file] = ops[meta.file] or { replaces = {}, deletes = {}, appends = {} }
-      table.insert(ops[meta.file].deletes, { start_lnum = meta.start_lnum, end_lnum = meta.end_lnum })
+      table.insert(file_ops(meta.file).deletes, delete_op(meta))
       if not all_empty then
-        ops[blk.src] = ops[blk.src] or { replaces = {}, deletes = {}, appends = {} }
-        table.insert(ops[blk.src].appends, vim.deepcopy(blk.new_lines))
+        table.insert(file_ops(blk.src).appends, vim.deepcopy(blk.new_lines))
       end
     elseif all_empty then
-      ops[meta.file] = ops[meta.file] or { replaces = {}, deletes = {}, appends = {} }
-      table.insert(ops[meta.file].deletes, { start_lnum = meta.start_lnum, end_lnum = meta.end_lnum })
+      table.insert(file_ops(meta.file).deletes, delete_op(meta))
     elseif not lines_equal(blk.new_lines, meta.orig_lines) then
-      ops[meta.file] = ops[meta.file] or { replaces = {}, deletes = {}, appends = {} }
-      table.insert(ops[meta.file].replaces,
-        { start_lnum = meta.start_lnum, end_lnum = meta.end_lnum, new_lines = vim.deepcopy(blk.new_lines) })
+      table.insert(file_ops(meta.file).replaces, {
+        start_lnum = meta.start_lnum,
+        end_lnum = meta.end_lnum,
+        new_lines = vim.deepcopy(blk.new_lines),
+        orig_lines = meta.orig_lines,
+      })
     end
-    ::continue::
   end
 
   -- 检测 meta 有、buffer 无的 id = 用户在 buffer 里删除了整块(含注释)
   -- (注:state.meta 只含本次渲染进 buffer 的块,所以 filtered-out 的 done task 不会误删)
   for id, meta in pairs(state.meta) do
     if not seen[id] then
-      ops[meta.file] = ops[meta.file] or { replaces = {}, deletes = {}, appends = {} }
-      table.insert(ops[meta.file].deletes, { start_lnum = meta.start_lnum, end_lnum = meta.end_lnum })
+      table.insert(file_ops(meta.file).deletes, delete_op(meta))
     end
   end
 
@@ -326,19 +399,38 @@ function M.writeback(buf)
   local new_tasks = extract_new_tasks(orphans)
   local cap_path = capture.resolve_target_file()
   if #new_tasks > 0 then
-    ops[cap_path] = ops[cap_path] or { replaces = {}, deletes = {}, appends = {} }
     for _, t in ipairs(new_tasks) do
-      table.insert(ops[cap_path].appends, t)
+      table.insert(file_ops(cap_path).appends, t)
     end
   end
 
-  local failures = 0
-  for file, file_ops in pairs(ops) do
-    local ok, err = apply_ops_to_file(file, file_ops)
-    if not ok then
-      failures = failures + 1
-      vim.notify(("md-agenda: %s 跳过 (%s)"):format(file, err), vim.log.levels.WARN)
+  local files = {}
+  for file in pairs(ops) do table.insert(files, file) end
+  table.sort(files)
+  local plans = {}
+  for _, file in ipairs(files) do
+    local plan, err = prepare_write_plan(file, ops[file])
+    if not plan then
+      vim.notify(("md-agenda: %s 写回预检失败 (%s),未写入任何文件"):format(file, err), vim.log.levels.ERROR)
+      return false
     end
+    table.insert(plans, plan)
+  end
+
+  local written = {}
+  for _, plan in ipairs(plans) do
+    local ok, err = write_plan(plan)
+    if not ok then
+      local msg = ("md-agenda: %s 写入失败 (%s),bulk 内容已保留"):format(plan.file, err)
+      if #written > 0 then
+        state.partial_writes = vim.deepcopy(written)
+        msg = msg .. ";已写入文件: " .. table.concat(written, ", ")
+          .. ";此 bulk 禁止重试,请人工核对后明确丢弃并重新 open"
+      end
+      vim.notify(msg, vim.log.levels.ERROR)
+      return false
+    end
+    table.insert(written, plan.file)
   end
 
   -- 重新 collect + render,反映最新状态
@@ -347,11 +439,8 @@ function M.writeback(buf)
   render(buf, items)
 
   vim.bo[buf].modified = false
-  local msg = "md-agenda: 写回完成"
-  if failures > 0 then
-    msg = msg .. (", %d 文件跳过"):format(failures)
-  end
-  vim.notify(msg, vim.log.levels.INFO)
+  vim.notify("md-agenda: 写回完成", vim.log.levels.INFO)
+  return true
 end
 
 -- ========== open ==========
@@ -366,7 +455,11 @@ function M.open(state_filter)
     if vim.bo[state.buf].modified then
       local choice = vim.fn.confirm("bulk buffer 已修改", "保存\n丢弃\n取消", 1)
       if choice == 1 then
-        M.writeback(state.buf)
+        if not M.writeback(state.buf) then
+          vim.api.nvim_set_current_buf(state.buf)
+          return
+        end
+        vim.api.nvim_buf_delete(state.buf, { force = true })
       elseif choice == 2 then
         vim.api.nvim_buf_delete(state.buf, { force = true })
       else

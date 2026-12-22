@@ -14,20 +14,23 @@ local LINE_PAT = "^(#+)%s%[(.)%]%[(.-)%](.*)$"
 --- @return string|nil ts_end  紧贴 ts 的方括号串(含 [])或 nil
 --- @return string rest        空白 + 标题(或 nil = 不是合法任务行)
 local function split_tail(tail)
-  local ts_end, rest
-  if tail:sub(1, 1) == "[" then
-    local b = tail:match("^%[[^%]]*%]")
-    if b then
-      local after = tail:sub(#b + 1)
-      if after:match("^%s") then
-        ts_end, rest = b, after
-      end
-    end
+  local brackets = {}
+  local pos = 1
+  while tail:sub(pos, pos) == "[" do
+    local bracket = tail:sub(pos):match("^%[[^%]]*%]")
+    if not bracket then break end
+    table.insert(brackets, bracket)
+    pos = pos + #bracket
   end
-  if not rest then
-    if tail:match("^%s") then
-      rest = tail
-    end
+  local after = tail:sub(pos)
+  if not after:match("^%s") then return nil, nil end
+
+  local ts_end = brackets[1]
+  local rest
+  if ts_end then
+    rest = table.concat(brackets, "", 2) .. after
+  else
+    rest = tail
   end
   return ts_end, rest
 end

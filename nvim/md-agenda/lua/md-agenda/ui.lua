@@ -38,12 +38,7 @@ function M.input_date(prompt, cb)
 
   local function validate(s)
     if s == nil or s == "" then return nil end
-    -- 接受纯日期或带时间
-    local d = s:match("^(%d%d%d%d%-%d%d%-%d%d)$")
-    if d then return d end
-    local dt = s:match("^(%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d)$")
-    if dt then return dt end
-    return nil
+    return date.parse_point(s)
   end
 
   if has_input() then

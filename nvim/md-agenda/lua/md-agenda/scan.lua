@@ -20,49 +20,92 @@ local RG_PATTERN = "^#+\\s\\[.\\](\\[.*\\])+\\s"
 function M.scan(dirs, cb)
   local expanded = {}
   for _, d in ipairs(dirs) do
-    table.insert(expanded, vim.fn.expand(d))
+    table.insert(expanded, vim.fn.fnamemodify(vim.fn.expand(d), ":p"))
   end
 
-  local args = { "rg", "-n", "--with-filename", "--color=never", "-t", "markdown", "-e", RG_PATTERN }
+  local args = { "rg", "-n", "--with-filename", "--null", "--color=never", "-t", "markdown", "-e", RG_PATTERN }
   for _, d in ipairs(expanded) do
     table.insert(args, d)
   end
 
-  local stdout = {}
+  local stdout_carry = ""
+  local stderr = {}
   local result = {}
 
-  local function done()
-    -- 解析 stdout 行: file:lnum:line
-    -- 非贪心取第一个 :lnum: 三元组; 行内容若含 :数字: 也不会干扰
-    -- (路径中含 : 时回溯仍可正确分界, 除非路径本身含 :数字:)
-    for _, line in ipairs(stdout) do
-      local head, lnum_str = line:match("^(.-):(%d+):")
-      if head and lnum_str then
-        local lnum = tonumber(lnum_str)
-        if lnum then
-          result[head] = result[head] or {}
-          table.insert(result[head], lnum)
-        end
-      end
+  local function consume_line(line)
+    local file, lnum = line:match("^(.-)%z(%d+):")
+    lnum = tonumber(lnum)
+    if file and lnum then
+      result[file] = result[file] or {}
+      table.insert(result[file], lnum)
+    end
+  end
+
+  local function consume_stdout(data, flush)
+    stdout_carry = stdout_carry .. (data or "")
+    while true do
+      local newline = stdout_carry:find("\n", 1, true)
+      if not newline then break end
+      consume_line(stdout_carry:sub(1, newline - 1))
+      stdout_carry = stdout_carry:sub(newline + 1)
+    end
+    if flush and stdout_carry ~= "" then
+      consume_line(stdout_carry)
+      stdout_carry = ""
+    end
+  end
+
+  local function done(res)
+    consume_stdout(nil, true)
+    if res.code ~= 0 and res.code ~= 1 then
+      local detail = vim.trim(table.concat(stderr))
+      local msg = ("md-agenda: rg 退出码 %s"):format(tostring(res.code))
+      if detail ~= "" then msg = msg .. ": " .. detail end
+      vim.notify(msg, vim.log.levels.ERROR)
+      cb({})
+      return
     end
     cb(result)
   end
 
   local j = vim.system(args, {
     stdout = function(err, data)
-      if data then
-        for line in data:gmatch("[^\n]+") do
-          table.insert(stdout, line)
-        end
-      end
+      if err then table.insert(stderr, tostring(err)) end
+      if data then consume_stdout(data, false) end
     end,
-    stderr = function(_, _) end,
-  }, function()
-    done()
-  end)
+    stderr = function(err, data)
+      if err then table.insert(stderr, tostring(err)) end
+      if data then table.insert(stderr, data) end
+    end,
+  }, done)
 
   -- 保存 job 句柄避免被 GC
   M._job = j
+end
+
+-- 按 nvim buffer 的行语义读取文件,仅归一化 CRLF 的 \r。
+-- 空文件和末尾无换行的形状与逐行 io 读取一致;独立 \r 原样保留。
+--- @param file string
+--- @return string[]|nil
+function M.read_lines(file)
+  local f = io.open(file, "rb")
+  if not f then return nil end
+  local data = f:read("*a")
+  f:close()
+  if not data then return nil end
+
+  local lines = {}
+  local from = 1
+  while true do
+    local newline = data:find("\n", from, true)
+    if not newline then break end
+    local line = data:sub(from, newline - 1)
+    if line:sub(-1) == "\r" then line = line:sub(1, -2) end
+    table.insert(lines, line)
+    from = newline + 1
+  end
+  if from <= #data then table.insert(lines, data:sub(from)) end
+  return lines
 end
 
 -- 给定文件所有行 + marked heading 行号列表(已排序),用栈算法算 top-level 集合。
@@ -89,17 +132,17 @@ end
 
 -- 检测一行是否为 fenced code block 的围栏行(开/闭均返回 true)。
 -- CommonMark 规则:行首 0-3 空格 + 3+ 个 ` 或 ~;开 fence 后可接 info string,闭 fence 后只能有空白。
--- 返回 fence 字符("`" 或 "~")或 nil。
+-- 返回 fence 字符、长度和后续文本,或非围栏行时返回 nil。
 local function fence_char(line)
-  local stripped = line:match("^%s*(%S.*)")
-  if not stripped then return nil end
+  local indent, stripped = line:match("^( *)(%S.*)")
+  if not stripped or #indent > 3 then return nil end
   local c = stripped:sub(1, 1)
   if c ~= "`" and c ~= "~" then return nil end
   -- 整行前缀是否全是同一字符(3+ 个)
-  local run = stripped:match("^[`~]+")
+  local run = stripped:match("^" .. c .. "+")
   if not run or #run < 3 then return nil end
   if run:sub(1, 1) ~= c then return nil end
-  return c
+  return c, #run, stripped:sub(#run + 1)
 end
 
 -- 给定 top-level marked heading 行号 + 文件所有行,扫到下一 heading_level ≤ 它的前一行(剥尾随空行),或 EOF。
@@ -109,14 +152,16 @@ local function compute_subtree_end(lines, start_lnum, lvl)
   local end_lnum = #lines
   local in_fence = false
   local fence_c = nil
+  local fence_len = nil
   for i = start_lnum + 1, #lines do
     local line = lines[i]
-    local fc = fence_char(line)
+    local fc, fl, trailing = fence_char(line)
     if in_fence then
-      -- 在 fence 内:同字符的围栏行视为闭合 fence
-      if fc and fc == fence_c then
+      -- 在 fence 内:同字符、长度不缩短且后续仅空白的围栏行才闭合
+      if fc == fence_c and fl >= fence_len and trailing:match("^%s*$") then
         in_fence = false
         fence_c = nil
+        fence_len = nil
       end
       -- fence 内的行一律不视为 heading
     else
@@ -124,6 +169,7 @@ local function compute_subtree_end(lines, start_lnum, lvl)
         -- 开 fence
         in_fence = true
         fence_c = fc
+        fence_len = fl
       else
         local l = parse.heading_level(line)
         if l and l <= lvl then
@@ -150,17 +196,36 @@ function M.split_blocks(file, lnums)
   if not lnums or #lnums == 0 then return {} end
 
   -- 用 Lua io 读文件(避免 vim.fn.readfile 在 fast event 上下文受限)
-  local f = io.open(file, "r")
-  if not f then return {} end
-  local lines = {}
-  for line in f:lines() do
-    table.insert(lines, line)
-  end
-  f:close()
-  if #lines == 0 then return {} end
+  local lines = M.read_lines(file)
+  if not lines or #lines == 0 then return {} end
 
   -- rg 已保证 lnums 是 marked heading 行;排序防御
   table.sort(lnums)
+
+  local marked = {}
+  for _, lnum in ipairs(lnums) do marked[lnum] = true end
+  local filtered_lnums = {}
+  local in_fence = false
+  local fence_c = nil
+  local fence_len = nil
+  for i, line in ipairs(lines) do
+    local fc, fl, trailing = fence_char(line)
+    if in_fence then
+      if fc == fence_c and fl >= fence_len and trailing:match("^%s*$") then
+        in_fence = false
+        fence_c = nil
+        fence_len = nil
+      end
+    elseif fc then
+      in_fence = true
+      fence_c = fc
+      fence_len = fl
+    elseif marked[i] then
+      table.insert(filtered_lnums, i)
+    end
+  end
+  lnums = filtered_lnums
+  if #lnums == 0 then return {} end
 
   local is_top = compute_top_level(lines, lnums)
 

@@ -242,12 +242,9 @@ local function cursor_day(self)
 end
 
 local function shift_month(self, delta)
-  self.m = self.m + delta
-  if self.m > 12 then
-    self.m, self.y = 1, self.y + 1
-  elseif self.m < 1 then
-    self.m, self.y = 12, self.y - 1
-  end
+  local month_index = self.y * 12 + self.m - 1 + delta
+  self.y = math.floor(month_index / 12)
+  self.m = month_index % 12 + 1
   self.d = 1
   self.grid = M.build_grid(self.y, self.m, self.week_start)
   render(self)
@@ -323,13 +320,8 @@ local function read_date(self)
       vim.notify("md-agenda: 无效日期: " .. s, vim.log.levels.WARN)
       return
     end
-    local y, m, d = p:match("^(%d%d%d%d)-(%d%d)-(%d%d)$")
+    local y, m, d = p:match("^(%d%d%d%d)-(%d%d)-(%d%d)")
     y, m, d = tonumber(y), tonumber(m), tonumber(d)
-    -- parse_point 仅校验格式, 这里再校验真实日期范围
-    if not (m and m >= 1 and m <= 12 and d and d >= 1 and d <= date.days_in_month(y, m)) then
-      vim.notify("md-agenda: 无效日期: " .. s, vim.log.levels.WARN)
-      return
-    end
     self.y, self.m, self.d = y, m, d
     local hh, mm = p:match("T(%d%d):(%d%d)")
     if hh then

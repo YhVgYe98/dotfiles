@@ -19,6 +19,8 @@
     ["natecraddock/workspaces.nvim"]
     :commit "55a1eb6f5b72e07ee8333898254e113e927180ca"
     :lazy true
+    :init #(when (= vim.g.workspace_remote_hosts nil)
+             (set vim.g.workspace_remote_hosts ["server"]))
     :event "VeryLazy"
     :cmd ["WorkspacesAdd" "WorkspacesRemove" "WorkspacesRename"
           "WorkspacesList" "WorkspacesOpen"]

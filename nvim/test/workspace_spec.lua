@@ -41,6 +41,8 @@ local function clear_workspace_records()
   for _, path in ipairs({
     vim.fn.stdpath('data') .. '/workspaces',
     vim.env.XDG_DATA_HOME .. '/nvim-remote/workspaces',
+    vim.fn.stdpath('data') .. '/.workspace-request',
+    vim.env.XDG_DATA_HOME .. '/nvim-remote/.workspace-request',
   }) do
     local stat = vim.uv.fs_stat(path)
     if stat then
@@ -56,6 +58,31 @@ local workspace = require('workspace')
 local workspaces = require('workspaces')
 local snacks = require('snacks.picker')
 local oil = require('oil')
+
+local default_remote_hosts = vim.g.workspace_remote_hosts
+expect(vim.deep_equal(default_remote_hosts, { 'server' }),
+  'workspace_remote_hosts default mismatch: ' .. vim.inspect(default_remote_hosts))
+vim.g.workspace_remote_hosts = {}
+
+local function stub_ssh(respond, fn)
+  local original = vim.system
+  local calls = {}
+  vim.system = function(args, opts)
+    local call = { args = args, opts = opts }
+    table.insert(calls, call)
+    return {
+      wait = function(_, timeout)
+        call.timeout = timeout
+        return respond(call, #calls)
+      end,
+    }
+  end
+  local ok, err = xpcall(function()
+    fn(calls)
+  end, debug.traceback)
+  vim.system = original
+  if not ok then error(err, 0) end
+end
 
 local function with_buffer(name, filetype, fn)
   local origin = vim.api.nvim_get_current_buf()
@@ -351,6 +378,259 @@ check('workspace picker refreshes entries and opens with confirm or C-y', functi
   vim.api.nvim_set_current_tabpage(origin)
   workspaces.get, snacks.pick, workspaces.open = original_get, original_pick, original_open
 end)
+
+check('remote workspaces merge into the workspace picker with host labels', function()
+  local original_get, original_pick = workspaces.get, snacks.pick
+  local remote_data = table.concat({
+    'phobosX', '/home/zhengye.yang/phobosX', '2026-12-23T10:00:00', '', '',
+  }, '\0') .. '\n' .. table.concat({
+    'zhengye.yang', '/home/zhengye.yang/', '2026-12-22T10:00:00', '', '',
+  }, '\0') .. '\n' .. table.concat({
+    'dirs', '/home/zhengye.yang/dirs', '2026-12-21T10:00:00', 'directory', '',
+  }, '\0') .. '\n'
+  local opts
+  vim.g.workspace_remote_hosts = { 'server' }
+  local ok, err = xpcall(function()
+    stub_ssh(function() return { code = 0, stdout = remote_data, stderr = '' } end, function(calls)
+      workspaces.get = function() return { { name = 'root-a', path = root_a } } end
+      snacks.pick = function(o) opts = o end
+      workspace['pick-workspaces']()
+      expect(#calls == 1, 'expected one remote query, got ' .. #calls)
+      local argv = calls[1].args
+      expect(argv[1] == 'ssh', 'remote query must invoke ssh: ' .. tostring(argv[1]))
+      expect(vim.tbl_contains(argv, 'BatchMode=yes'), 'ssh BatchMode missing')
+      expect(vim.tbl_contains(argv, 'ConnectTimeout=5'), 'ssh ConnectTimeout missing')
+      expect(argv[#argv - 1] == 'server', 'ssh host mismatch: ' .. tostring(argv[#argv - 1]))
+      local command = argv[#argv]
+      expect(command:find('nvim-remote', 1, true) and command:find('XDG_DATA_HOME', 1, true)
+        and command:find('workspaces', 1, true), 'remote query command mismatch: ' .. command)
+      expect(#opts.items == 3, 'expected 1 local + 2 remote items (directory skipped), got ' .. #opts.items)
+      local local_item, first, second = opts.items[1], opts.items[2], opts.items[3]
+      expect(local_item.name == 'root-a' and not local_item.remote, 'local item mismatch')
+      expect(first.remote == true and first.host == 'server', 'remote marker missing')
+      expect(first.name == 'phobosX' and first.path == '/home/zhengye.yang/phobosX',
+        'remote parse mismatch: ' .. vim.inspect(first))
+      expect(first.text == '[server] phobosX  /home/zhengye.yang/phobosX',
+        'remote text mismatch: ' .. tostring(first.text))
+      expect(first.file == first.path, 'remote file field mismatch')
+      expect(second.name == 'zhengye.yang', 'second remote item mismatch')
+      expect(opts.format(first)[1][1] == '[server] phobosX  /home/zhengye.yang/phobosX', 'remote format mismatch')
+      expect(opts.format(local_item)[1][1] == 'root-a  ' .. root_a, 'local format changed')
+      local preview_lines
+      opts.preview({
+        item = first,
+        preview = {
+          reset = function() end,
+          set_lines = function(_, lines) preview_lines = lines end,
+          highlight = function() end,
+        },
+      })
+      expect(preview_lines and table.concat(preview_lines, '\n'):find('/home/zhengye.yang/phobosX', 1, true),
+        'remote preview did not render the remote path')
+    end)
+  end, debug.traceback)
+  vim.g.workspace_remote_hosts = {}
+  workspaces.get, snacks.pick = original_get, original_pick
+  if not ok then error(err, 0) end
+end)
+
+check('failed or timed-out remote queries warn and keep local picker items', function()
+  local original_get, original_pick, original_notify = workspaces.get, snacks.pick, vim.notify
+  local notices, opts = {}, nil
+  vim.g.workspace_remote_hosts = { 'offline', 'slow' }
+  local responses = {
+    offline = { code = 255, stdout = '', stderr = 'ssh: connect to host offline port 22: Connection refused\n' },
+    slow = { code = 124, stdout = '', stderr = '' },
+  }
+  local ok, err = xpcall(function()
+    stub_ssh(function(call)
+      return responses[call.args[#call.args - 1]]
+    end, function(calls)
+      workspaces.get = function() return { { name = 'root-a', path = root_a } } end
+      snacks.pick = function(o) opts = o end
+      vim.notify = function(message, level)
+        table.insert(notices, { message = tostring(message), level = level })
+      end
+      workspace['pick-workspaces']()
+      expect(#calls == 2, 'expected one query per host, got ' .. #calls)
+      expect(#opts.items == 1 and opts.items[1].name == 'root-a' and not opts.items[1].remote,
+        'local items changed after remote failures')
+    end)
+  end, debug.traceback)
+  vim.g.workspace_remote_hosts = {}
+  workspaces.get, snacks.pick, vim.notify = original_get, original_pick, original_notify
+  if not ok then error(err, 0) end
+  expect(#notices == 2, 'expected two remote failure warnings, got ' .. #notices)
+  for i, notice in ipairs(notices) do
+    expect(notice.level == vim.log.levels.WARN, 'remote failure warning level mismatch ' .. i)
+    expect(notice.message:find('Workspaces: failed to read remote workspaces from ', 1, true) == 1,
+      'unexpected remote failure warning: ' .. notice.message)
+  end
+  expect(notices[1].message:find('offline', 1, true) and notices[1].message:find('Connection refused', 1, true),
+    'ssh stderr was not reported: ' .. notices[1].message)
+  expect(notices[2].message:find('slow', 1, true) and notices[2].message:find('timed out', 1, true),
+    'timeout was not reported: ' .. notices[2].message)
+end)
+
+check('remote picker confirm and C-y write the request before ssh connect', function()
+  local original_get, original_pick = workspaces.get, snacks.pick
+  local original_cmd, original_notify, original_open = vim.cmd, vim.notify, workspaces.open
+  local opts, closed = nil, false
+  local events, write_call, notices, local_opens = {}, nil, {}, 0
+  local remote_item = {
+    name = 'phobosX', path = '/home/zhengye.yang/phobosX', host = 'server', remote = true,
+    text = '[server] phobosX  /home/zhengye.yang/phobosX', file = '/home/zhengye.yang/phobosX',
+  }
+  local ok, err = xpcall(function()
+    workspaces.get = function() return { { name = 'root-a', path = root_a } } end
+    workspaces.open = function() local_opens = local_opens + 1 end
+    snacks.pick = function(o) opts = o end
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    vim.cmd = function(cmd)
+      table.insert(events, 'cmd:' .. tostring(cmd))
+    end
+    stub_ssh(function(call)
+      table.insert(events, 'ssh')
+      write_call = call
+      return { code = 0, stdout = '', stderr = '' }
+    end, function()
+      workspace['pick-workspaces']()
+      local picker = { close = function() closed = true end }
+      opts.confirm.action(picker, remote_item)
+      expect(vim.wait(2000, function() return #events >= 2 end, 10), 'remote confirm did not write and connect')
+      expect(closed, 'remote confirm did not close picker')
+      expect(#events == 2 and events[1] == 'ssh' and events[2] == 'cmd:connect ssh://server',
+        'remote confirm order mismatch: ' .. vim.inspect(events))
+      expect(write_call.args[1] == 'ssh' and write_call.args[#write_call.args - 1] == 'server',
+        'request ssh arguments mismatch: ' .. vim.inspect(write_call.args))
+      local write_cmd = write_call.args[#write_call.args]
+      expect(write_cmd:find('mkdir -p', 1, true) and write_cmd:find('cat >', 1, true)
+        and write_cmd:find('.workspace-request', 1, true), 'request write command mismatch: ' .. write_cmd)
+      expect(write_call.opts.text == true, 'request write is not text mode')
+      local request = vim.json.decode(write_call.opts.stdin)
+      expect(request.name == 'phobosX' and request.path == remote_item.path and request.host == 'server',
+        'request payload mismatch: ' .. vim.inspect(request))
+      events, write_call = {}, nil
+      opts.actions.open_workspace_tab(picker, remote_item)
+      expect(vim.wait(2000, function() return #events >= 2 end, 10), 'remote C-y did not write and connect')
+      expect(#events == 2 and events[1] == 'ssh' and events[2] == 'cmd:connect ssh://server',
+        'remote C-y order mismatch: ' .. vim.inspect(events))
+    end)
+  end, debug.traceback)
+  vim.g.workspace_remote_hosts = {}
+  workspaces.get, snacks.pick, vim.cmd, vim.notify, workspaces.open =
+    original_get, original_pick, original_cmd, original_notify, original_open
+  if not ok then error(err, 0) end
+  expect(local_opens == 0, 'remote items opened a local workspace')
+  expect(#notices == 0, 'remote confirm emitted unexpected notices: ' .. vim.inspect(notices))
+end)
+
+check('remote request write failure reports ERROR and skips connect', function()
+  local original_get, original_pick = workspaces.get, snacks.pick
+  local original_cmd, original_notify = vim.cmd, vim.notify
+  local opts, notices, events = nil, {}, {}
+  local remote_item = {
+    name = 'phobosX', path = '/home/zhengye.yang/phobosX', host = 'server', remote = true,
+    text = '[server] phobosX  /home/zhengye.yang/phobosX', file = '/home/zhengye.yang/phobosX',
+  }
+  local ok, err = xpcall(function()
+    workspaces.get = function() return { { name = 'root-a', path = root_a } } end
+    snacks.pick = function(o) opts = o end
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    vim.cmd = function(cmd) table.insert(events, tostring(cmd)) end
+    stub_ssh(function()
+      return { code = 255, stdout = '', stderr = 'mkdir: cannot create directory: Permission denied\n' }
+    end, function()
+      workspace['pick-workspaces']()
+      opts.confirm.action({ close = function() end }, remote_item)
+      expect(vim.wait(2000, function() return #notices >= 1 end, 10), 'write failure did not notify')
+      vim.wait(100)
+    end)
+  end, debug.traceback)
+  vim.g.workspace_remote_hosts = {}
+  workspaces.get, snacks.pick, vim.cmd, vim.notify = original_get, original_pick, original_cmd, original_notify
+  if not ok then error(err, 0) end
+  expect(#events == 0, 'write failure must not connect: ' .. vim.inspect(events))
+  expect(#notices == 1 and notices[1].level == vim.log.levels.ERROR,
+    'write failure did not emit one ERROR: ' .. vim.inspect(notices))
+  expect(notices[1].message:find('failed to write remote workspace request', 1, true)
+    and notices[1].message:find('server', 1, true)
+    and notices[1].message:find('Permission denied', 1, true),
+    'unexpected write failure message: ' .. notices[1].message)
+end)
+
+check('remote request hook opens a workspace only under the nvim-remote appname', function()
+  local original_appname = vim.env.NVIM_APPNAME
+  local original_open, original_notify = workspaces.open, vim.notify
+  local opened, notices = {}, {}
+  local remote_data = vim.env.XDG_DATA_HOME .. '/nvim-remote'
+  local request_path = remote_data .. '/.workspace-request'
+  local ok, err = xpcall(function()
+    vim.fn.mkdir(remote_data, 'p')
+    local function write_request(request)
+      vim.fn.writefile({ vim.json.encode(request) }, request_path)
+    end
+    workspaces.open = function(name) table.insert(opened, name) end
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    write_request({ name = 'phobosX', path = '/home/zhengye.yang/phobosX', host = 'server' })
+    vim.env.NVIM_APPNAME = nil
+    workspace['maybe-open-remote-request']()
+    vim.wait(100)
+    expect(#opened == 0, 'hook opened a workspace outside nvim-remote appname')
+    expect(vim.uv.fs_stat(request_path) ~= nil, 'hook consumed the request outside nvim-remote appname')
+    vim.env.NVIM_APPNAME = 'nvim-remote'
+    expect(vim.fn.stdpath('data') == remote_data,
+      'isolated remote data dir mismatch: ' .. vim.fn.stdpath('data'))
+    workspace['maybe-open-remote-request']()
+    expect(vim.wait(1000, function() return #opened == 1 end, 10), 'hook did not open the pending workspace')
+    expect(opened[1] == 'phobosX', 'hook opened the wrong workspace: ' .. tostring(opened[1]))
+    expect(vim.uv.fs_stat(request_path) == nil, 'hook did not delete the consumed request')
+    workspace['maybe-open-remote-request']()
+    vim.wait(100)
+    expect(#opened == 1, 'hook opened the workspace more than once')
+    vim.fn.writefile({ '{not json' }, request_path)
+    workspace['maybe-open-remote-request']()
+    vim.wait(100)
+    expect(#opened == 1, 'invalid request opened a workspace')
+    expect(#notices == 1 and notices[1].level == vim.log.levels.WARN, 'invalid request did not WARN')
+    expect(vim.uv.fs_stat(request_path) == nil, 'invalid request was not consumed')
+    workspaces.open = function() error('open exploded') end
+    write_request({ name = 'broken', path = '/home/zhengye.yang/broken', host = 'server' })
+    workspace['maybe-open-remote-request']()
+    expect(vim.wait(1000, function() return #notices == 2 end, 10), 'hook open failure did not notify')
+    expect(notices[2].level == vim.log.levels.ERROR, 'hook open failure level mismatch')
+    expect(notices[2].message:find('failed to open remote workspace', 1, true)
+      and notices[2].message:find('broken', 1, true),
+      'unexpected hook open failure message: ' .. notices[2].message)
+  end, debug.traceback)
+  vim.env.NVIM_APPNAME = original_appname
+  workspaces.open, vim.notify = original_open, original_notify
+  if not ok then error(err, 0) end
+end)
+
+check('remote appname setup registers a persistent UIEnter hook, local appname does not', function()
+  local original_appname = vim.env.NVIM_APPNAME
+  local ok, err = xpcall(function()
+    vim.env.NVIM_APPNAME = 'nvim-remote'
+    workspace.setup()
+    local remote_hooks = vim.api.nvim_get_autocmds({ event = 'UIEnter', group = 'workspace-remote-request' })
+    expect(#remote_hooks == 1, 'expected one remote UIEnter hook, got ' .. #remote_hooks)
+    expect(type(remote_hooks[1].callback) == 'function', 'remote UIEnter hook has no callback')
+  end, debug.traceback)
+  vim.env.NVIM_APPNAME = original_appname
+  local restore_ok, restore_err = xpcall(function() workspace.setup() end, debug.traceback)
+  if not ok then error(err, 0) end
+  if not restore_ok then error(restore_err, 0) end
+  local local_hooks = vim.api.nvim_get_autocmds({ event = 'UIEnter', group = 'workspace-remote-request' })
+  expect(#local_hooks == 0, 'local appname setup registered the remote UIEnter hook')
+end)
+
 
 check('NVIM_APPNAME=nvim-remote disables LSP without NO_LSP or remote data', function()
   local fennel = vim.fn.stdpath('data') .. '/fennel-1.6.1.lua'

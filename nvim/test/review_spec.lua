@@ -290,7 +290,7 @@ check('gl in Oil opens graph of the browsed repository, not the launch cwd', fun
   use_source()
 end)
 
-check('gl in Oil outside a Git worktree only notifies without opening a view', function()
+check('gl and gs in Oil outside a Git worktree only notify without opening a view', function()
   local plain = vim.fn.tempname()
   vim.fn.mkdir(plain, 'p')
   plain = vim.uv.fs_realpath(plain)
@@ -298,11 +298,13 @@ check('gl in Oil outside a Git worktree only notifies without opening a view', f
   use_source()
   open_oil(plain)
   local tabs = #vim.api.nvim_list_tabpages()
-  local notices = capture_notices(function() map_callback(' gl') end)
-  expect(#notices == 1 and notices[1].level == vim.log.levels.ERROR
-    and notices[1].message == 'Current buffer is not in a Git worktree',
-    'expected one targeted ERROR notice: ' .. vim.inspect(notices))
-  expect(#vim.api.nvim_list_tabpages() == tabs, 'gl outside a worktree opened a tab')
+  for _, lhs in ipairs({ ' gl', ' gs' }) do
+    local notices = capture_notices(function() map_callback(lhs) end)
+    expect(#notices == 1 and notices[1].level == vim.log.levels.ERROR
+      and notices[1].message == 'Current buffer is not in a Git worktree',
+      lhs .. ' expected one targeted ERROR notice: ' .. vim.inspect(notices))
+    expect(#vim.api.nvim_list_tabpages() == tabs, lhs .. ' outside a worktree opened a tab')
+  end
   use_source()
 end)
 
@@ -325,6 +327,185 @@ check('Oil without a usable directory falls back to cwd for gl', function()
   end)
   oil.get_current_dir = original_get_dir
   expect(ok, tostring(err))
+  use_source()
+end)
+
+check('gl shows commits that only exist on a local branch', function()
+  local branch_repo = vim.fn.tempname()
+  vim.fn.mkdir(branch_repo, 'p')
+  run({ 'git', '-C', branch_repo, 'init', '-q', '-b', 'master' })
+  vim.fn.writefile({ 'main' }, branch_repo .. '/main.txt')
+  run({ 'git', '-C', branch_repo, 'add', '.' })
+  run({ 'git', '-C', branch_repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'main-commit' })
+  run({ 'git', '-C', branch_repo, 'checkout', '-q', '-b', 'backup/feature' })
+  vim.fn.writefile({ 'backup' }, branch_repo .. '/backup.txt')
+  run({ 'git', '-C', branch_repo, 'add', '.' })
+  run({ 'git', '-C', branch_repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'branch-only-commit' })
+  run({ 'git', '-C', branch_repo, 'checkout', '-q', 'master' })
+  branch_repo = vim.uv.fs_realpath(branch_repo)
+  table.insert(oil_fixtures, branch_repo)
+  use_source()
+  open_oil(branch_repo)
+  local origin = vim.api.nvim_get_current_tabpage()
+  map_callback(' gl')
+  wait_graph()
+  expect(graph_workdir() == branch_repo, 'branch graph used the wrong repository: ' .. tostring(graph_workdir()))
+  local text = graph_text()
+  expect(text:find('branch-only-commit', 1, true), 'graph misses a commit that only exists on a local branch')
+  expect(text:find('backup/feature', 1, true), 'graph misses the local branch label')
+  expect(text:find('main-commit', 1, true), 'graph misses the HEAD branch commit')
+  expect(vim.fn.maparg('a', 'n') ~= '', 'flog all-branches toggle key is missing')
+  review.close()
+  expect(vim.api.nvim_get_current_tabpage() == origin, 'close did not restore the Oil origin tab')
+  expect(vim.bo.filetype == 'oil', 'close did not return to the Oil buffer')
+  use_source()
+end)
+
+check('gs in Oil opens the browsed repository status when cwd is outside Git', function()
+  local status_repo = vim.fn.tempname()
+  vim.fn.mkdir(status_repo, 'p')
+  run({ 'git', '-C', status_repo, 'init', '-q' })
+  vim.fn.writefile({ 'a', 'b', 'c' }, status_repo .. '/x.lua')
+  run({ 'git', '-C', status_repo, 'add', '.' })
+  run({ 'git', '-C', status_repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'status init' })
+  vim.fn.writefile({ 'a', 'B', 'c' }, status_repo .. '/x.lua')
+  status_repo = vim.uv.fs_realpath(status_repo)
+  table.insert(oil_fixtures, status_repo)
+  local origin_cwd = vim.fn.getcwd()
+  use_source()
+  open_oil(status_repo)
+  local origin_tab = vim.api.nvim_get_current_tabpage()
+  local tabs = #vim.api.nvim_list_tabpages()
+  vim.cmd('cd /tmp')
+  local cwd_check = vim.system({ 'git', '-C', vim.fn.getcwd(), 'rev-parse', '--show-toplevel' }, { text = true }):wait()
+  expect(cwd_check.code ~= 0, 'fixture cwd is unexpectedly a Git worktree')
+  local notices = capture_notices(function() map_callback(' gs') end)
+  local opened = vim.wait(5000, function() return vim.bo.filetype == 'fugitive' end, 20)
+  local text = graph_text()
+  local status_tab = vim.api.nvim_get_current_tabpage()
+  local tab_wins = #vim.api.nvim_tabpage_list_wins(0)
+  local tab_count = #vim.api.nvim_list_tabpages()
+  if status_tab ~= origin_tab then vim.cmd('tabclose') end
+  vim.cmd('cd ' .. vim.fn.fnameescape(origin_cwd))
+  expect(opened, 'Oil gs did not open a fugitive status buffer')
+  expect(#notices == 0, 'Oil gs emitted unexpected notices: ' .. vim.inspect(notices))
+  expect(status_tab ~= origin_tab, 'Oil status did not open in a new tab')
+  expect(tab_count == tabs + 1, 'Oil status left an unexpected tab count: ' .. tab_count)
+  expect(tab_wins == 1, 'Oil status tab has extra windows: ' .. tab_wins)
+  expect(text:find('x.lua', 1, true), 'Oil status does not list the repository file: ' .. text)
+  expect(text:find('Unstaged', 1, true), 'Oil status does not show unstaged changes: ' .. text)
+  expect(vim.api.nvim_get_current_tabpage() == origin_tab, 'closing Oil status did not restore the Oil tab')
+  expect(vim.bo.filetype == 'oil', 'closing Oil status did not return to the Oil buffer')
+  use_source()
+end)
+
+check('gs in a file buffer opens its repository status when cwd is outside Git', function()
+  local origin_cwd = vim.fn.getcwd()
+  use_source()
+  vim.cmd('cd /tmp')
+  local notices = capture_notices(function() map_callback(' gs') end)
+  local opened = vim.wait(5000, function() return vim.bo.filetype == 'fugitive' end, 20)
+  local text = graph_text()
+  local wins = #vim.api.nvim_list_wins()
+  local refresh_notices = capture_notices(function() map_callback(' gs') end)
+  local refresh_ft = vim.bo.filetype
+  vim.cmd('bdelete')
+  vim.cmd('cd ' .. vim.fn.fnameescape(origin_cwd))
+  expect(opened, 'file gs did not open a fugitive status buffer')
+  expect(#notices == 0, 'file gs emitted unexpected notices: ' .. vim.inspect(notices))
+  expect(#refresh_notices == 0 and refresh_ft == 'fugitive',
+    'gs inside status did not refresh it: ' .. vim.inspect(refresh_notices))
+  expect(wins == 2, 'file status did not open a split: ' .. wins)
+  expect(text:find('x.lua', 1, true), 'file status does not list the repository file: ' .. text)
+  expect(text:find('Unstaged', 1, true), 'file status does not show unstaged changes: ' .. text)
+  expect(vim.api.nvim_buf_get_name(0) == root .. '/x.lua', 'closing file status did not return to the file')
+end)
+
+check('gD in a file buffer diffs the worktree against HEAD~1', function()
+  use_source()
+  local notices = capture_notices(function() map_callback(' gD') end)
+  local diff_wins, fugitive_wins, ancestor_text = 0, 0, nil
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.wo[w].diff then diff_wins = diff_wins + 1 end
+    local buf = vim.api.nvim_win_get_buf(w)
+    if vim.api.nvim_buf_get_name(buf):find('^fugitive://') then
+      fugitive_wins = fugitive_wins + 1
+      ancestor_text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n')
+    end
+  end
+  expect(#notices == 0, 'gD emitted unexpected notices: ' .. vim.inspect(notices))
+  expect(diff_wins == 2, 'expected two diff windows, got ' .. diff_wins)
+  expect(fugitive_wins == 1, 'expected one fugitive ancestor window, got ' .. fugitive_wins)
+  expect(ancestor_text == vim.trim(run({ 'git', '-C', root, 'show', 'HEAD~1:x.lua' })),
+    'gD did not diff against HEAD~1: ' .. tostring(ancestor_text))
+  close_diff_windows()
+  expect(#vim.api.nvim_list_wins() == 1, 'diff windows were not closed')
+  expect(vim.bo.filetype == 'lua' and vim.api.nvim_buf_get_name(0) == root .. '/x.lua',
+    'gD close did not return to the file')
+end)
+
+check('gb and gd keymaps open blame and index diff for a file buffer', function()
+  use_source()
+  local notices = capture_notices(function() map_callback(' gb') end)
+  expect(#notices == 0, 'gb emitted unexpected notices: ' .. vim.inspect(notices))
+  expect(vim.bo.filetype == 'fugitiveblame', 'gb blame filetype is ' .. vim.bo.filetype)
+  expect(#vim.api.nvim_list_wins() == 2, 'gb did not open a blame split')
+  expect(graph_text():find('(t', 1, true) ~= nil, 'gb blame split does not show the fixture author')
+  vim.cmd('close')
+  expect(vim.api.nvim_buf_get_name(0) == root .. '/x.lua', 'closing blame did not return to the file')
+  notices = capture_notices(function() map_callback(' gd') end)
+  expect(#notices == 0, 'gd emitted unexpected notices: ' .. vim.inspect(notices))
+  local diff_wins, fugitive_wins = 0, 0
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.wo[w].diff then diff_wins = diff_wins + 1 end
+    if vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)):find('^fugitive://') then fugitive_wins = fugitive_wins + 1 end
+  end
+  expect(diff_wins == 2 and fugitive_wins == 1, 'gd diff windows mismatch: ' .. diff_wins .. '/' .. fugitive_wins)
+  close_diff_windows()
+  expect(#vim.api.nvim_list_wins() == 1, 'gd diff windows were not closed')
+end)
+
+check('Oil file-level Git actions notify clearly without opening views', function()
+  use_source()
+  open_oil(oil_fixtures[1])
+  local buf = vim.api.nvim_get_current_buf()
+  local tabs = #vim.api.nvim_list_tabpages()
+  local wins = #vim.api.nvim_list_wins()
+  local cases = {
+    { ' gb', 'Blame needs a file buffer; open a file first' },
+    { ' gd', 'Diff vs index needs a file buffer; open a file first' },
+    { ' gD', 'Diff vs HEAD~1 needs a file buffer; open a file first' },
+    { ' gL', 'File history needs a file buffer; open a file first, or use gl for the repository graph' },
+  }
+  for _, case in ipairs(cases) do
+    local lhs, expected = case[1], case[2]
+    local notices = capture_notices(function() map_callback(lhs) end)
+    expect(#notices == 1 and notices[1].level == vim.log.levels.ERROR and notices[1].message == expected,
+      lhs .. ' did not emit the expected notice: ' .. vim.inspect(notices))
+    expect(vim.bo.filetype == 'oil' and vim.api.nvim_get_current_buf() == buf,
+      lhs .. ' left the Oil buffer')
+    expect(#vim.api.nvim_list_tabpages() == tabs, lhs .. ' opened a tab')
+    expect(#vim.api.nvim_list_wins() == wins and not vim.wo.diff, lhs .. ' opened a window')
+  end
+  use_source()
+end)
+
+check('Git actions outside a worktree notify once without opening views', function()
+  use_source()
+  local plain_file = oil_fixtures[2] .. '/plain.txt'
+  vim.fn.writefile({ 'plain' }, plain_file)
+  vim.cmd('edit ' .. plain_file)
+  local buf = vim.api.nvim_get_current_buf()
+  local tabs = #vim.api.nvim_list_tabpages()
+  local wins = #vim.api.nvim_list_wins()
+  for _, lhs in ipairs({ ' gs', ' gb', ' gd', ' gD', ' gL' }) do
+    local notices = capture_notices(function() map_callback(lhs) end)
+    expect(#notices == 1 and notices[1].level == vim.log.levels.ERROR
+      and notices[1].message == 'Current buffer is not in a Git worktree',
+      lhs .. ' outside a worktree: ' .. vim.inspect(notices))
+    expect(vim.api.nvim_get_current_buf() == buf and #vim.api.nvim_list_tabpages() == tabs
+      and #vim.api.nvim_list_wins() == wins, lhs .. ' opened a view outside a worktree')
+  end
   use_source()
 end)
 
@@ -395,7 +576,8 @@ check('open-file-graph refuses Oil and unnamed buffers', function()
   use_source()
   open_oil(oil_fixtures[1])
   local notices = capture_notices(function() review['open-file-graph']() end)
-  expect(#notices == 1 and notices[1].message == 'Current buffer has no file history',
+  expect(#notices == 1
+    and notices[1].message == 'File history needs a file buffer; open a file first, or use gl for the repository graph',
     'Oil buffer was not refused: ' .. vim.inspect(notices))
   use_source()
   local origin_buf = vim.api.nvim_get_current_buf()
@@ -413,7 +595,7 @@ check('open-file-graph refuses files outside a Git worktree', function()
   vim.fn.writefile({ 'plain' }, plain_file)
   vim.cmd('edit ' .. plain_file)
   local notices = capture_notices(function() review['open-file-graph']() end)
-  expect(#notices == 1 and notices[1].message == 'Current file is not in a Git worktree',
+  expect(#notices == 1 and notices[1].message == 'Current buffer is not in a Git worktree',
     'plain file was not refused: ' .. vim.inspect(notices))
   use_source()
 end)
@@ -438,6 +620,7 @@ check('C buffer 设置 tags 且有 gd 兜底', function()
   expect(vim.bo.filetype == 'c', 'filetype 不是 c: ' .. vim.bo.filetype)
   expect(vim.bo.tags:find('tags', 1, true) ~= nil, 'tags 未设置: ' .. vim.bo.tags)
   expect(vim.fn.maparg('gd', 'n') ~= '', 'gd 未映射')
+  use_source()
 end)
 
 check('NVIM_NO_LINT=1 关闭 C 的 lint', function()

@@ -11,10 +11,10 @@
           "Gdiffsplit" "Gvdiffsplit" "Ghdiffsplit" "Gclog" "Glog"
           "Gcd" "Glcd" "Gwrite" "Gread" "Gremove" "Gmove"
           "Gbrowse" "GBrowse"]
-    :keys [(mt ["<leader>gs" "<cmd>Git<cr>"] :desc "Git Status")
-           (mt ["<leader>gb" "<cmd>Git blame<cr>"] :desc "Git Blame")
-           (mt ["<leader>gd" "<cmd>Gdiffsplit<cr>"] :desc "Diff vs Index")
-           (mt ["<leader>gD" "<cmd>Gdiffsplit ~1<cr>"] :desc "Diff vs HEAD~1")]))
+    :keys [(mt ["<leader>gs" #(call-at :git-review :open-status)] :desc "Git Status")
+           (mt ["<leader>gb" #(call-at :git-review :open-blame)] :desc "Git Blame")
+           (mt ["<leader>gd" #(call-at :git-review :open-diff-index)] :desc "Diff vs Index")
+           (mt ["<leader>gD" #(call-at :git-review :open-diff-ancestor)] :desc "Diff vs HEAD~1")]))
 
 (table.insert PKG (mt
     ["rbong/vim-flog"]

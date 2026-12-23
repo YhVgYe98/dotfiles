@@ -12,7 +12,7 @@ SDK（Software Development Kit，软件开发工具包）工作区常含多个 G
 实现需要达到以下结果。
 
 - 本地和 `remote-ssh` 共用 `<leader>fw`。
-- 使用 `:WorkspacesAdd` 注册单个根目录。
+- 使用 `<leader>W` 注册 Oil 当前浏览的目录，保留 `:WorkspacesAdd` 手动注册。
 - 文件搜索和文本搜索固定到活动工作区根目录。
 - 每个 tab 保存独立的工作区和 Git 上下文。
 - `<leader>gr` 选择一个仓库，并打开仓库历史。
@@ -34,7 +34,7 @@ SDK（Software Development Kit，软件开发工具包）工作区常含多个 G
 
 ## 依赖与配置
 
-在 `nvim/fnl/plugins/extras.fnl` 注册 `natecraddock/workspaces.nvim`。配置入口调用 `workspace.setup()`。
+在 `nvim/fnl/plugins/workspace.fnl` 注册 `natecraddock/workspaces.nvim`。配置入口调用 `workspace.setup()`。
 lazy spec 用 `commit` 固定到 `55a1eb6f5b72e07ee8333898254e113e927180ca`。
 本变更不引入全仓 `lazy-lock` 策略。
 不要加载插件附带的 Telescope extension。workspace picker 使用现有 Snacks。
@@ -64,12 +64,19 @@ lazy spec 用 `commit` 固定到 `55a1eb6f5b72e07ee8333898254e113e927180ca`。
 普通项目可以只有一个仓库。SDK 根目录可以包含多个仓库。
 仓库列表不写入 workspaces.nvim 的注册文件。插件仍只保存名称和根目录。
 
-`<leader>fW` 执行 `:WorkspacesAdd`。命令使用当前 tab 的目录。
-需要注册 SDK 时，先进入 SDK 根目录，再执行该命令。
-不要在 SDK 子仓库中执行注册，也不要运行 `:WorkspacesAddDir`。
+`<leader>W` 只在 Oil buffer 中注册 `oil.get_current_dir()` 返回的目录。
+workspace 名取目录的 basename。快捷键不读取 cwd、当前 buffer 文件路径或其他目录。
+非 Oil buffer 或 Oil 未返回目录时，配置只显示 WARN，不注册目录。
+空路径同样只提示，不回退到 cwd。
 
-插件原生命令可以继续存在。配置只给 `:WorkspacesAdd` 增加快捷入口。
-`auto_open=false` 和 `auto_dir=false` 避免意外切换。Oil 保持现有行为。
+注册不会调用 `workspaces.open()`，也不会切换 cwd。
+当前 tab 的 workspace 和 Git 上下文保持不变。
+`auto_open=false` 和 `auto_dir=false` 继续避免自动切换。
+
+插件原生命令 `:WorkspacesAdd` 保留，原有去重行为不变。
+命令仍按插件原语义使用当前 tab 的目录。
+需要手动注册 SDK 时，先进入 SDK 根目录，再执行该命令。
+不要在 SDK 子仓库中执行注册，也不要运行 `:WorkspacesAddDir`。
 
 ### tab 状态
 
@@ -169,6 +176,8 @@ repo picker 为每个条目设置 `file=<repo>`，与 workspace picker 共用内
 
 当前 buffer 的仓库另行解析。从文件所在目录运行 `git rev-parse --show-toplevel`。
 无文件路径时使用当前目录。解析失败时提示用户，不回退到无关仓库。
+Oil buffer 不解析 buffer 名。`gH`、`gd`、`gD` 直接用 `oil.get_current_dir(0)` 的浏览目录解析仓库。
+不需要注册 workspace。Oil 未返回目录或返回空串时，回退到当前目录。
 
 ## Diffview 上下文和 revision
 
@@ -178,10 +187,10 @@ repo picker 为每个条目设置 `file=<repo>`，与 workspace picker 共用内
 确认后保存原 tab handle，再执行 `DiffviewFileHistory` 的仓库定向形式。
 命令参数包含 `-C<selected_repo>`。路径用结构化 `vim.cmd` 参数传递，避免空格转义错误。
 
-`<leader>gH` 打开当前 buffer 所在仓库的历史。
+`<leader>gH` 打开当前 buffer 所在仓库的历史。Oil 浏览时直接用浏览目录解析仓库。
 `<leader>gh` 只打开当前文件历史，仓库也来自该文件。
 `gh` 使用源文件绝对路径和该文件的仓库，不使用另一个 tab 的 `selected_repo`。
-无活动文件或不在 Git 仓库时，`gh` 不打开历史。
+无活动文件或不在 Git 仓库时，`gh` 不打开历史。`gh` 仍只认真实文件，Oil 浏览目录不打开文件历史。
 
 打开命令返回后，将上下文写入新 review tab。若 Diffview 异步建 tab，则使用其 view-opened 事件完成传递。
 `workspace_root` 来自源 tab；没有工作区时保持 `nil`。`selected_repo` 来自本次解析或选择。
@@ -252,7 +261,7 @@ reset 也只影响当前 buffer。`hd` 的静态 desc 固定为 `Diff vs base`�
 | 模式或位置 | 键位 | 动作 | 英文 desc |
 | --- | --- | --- | --- |
 | normal | `<leader>fw` | workspace picker | `Workspaces` |
-| normal | `<leader>fW` | 当前 tab 根目录执行 `WorkspacesAdd` | `Add Workspace` |
+| normal | `<leader>W` | Oil 当前浏览目录注册为 workspace | `Add Oil Workspace` |
 | normal | `<leader>ff` | workspace 根目录文件搜索，无 workspace 时保持原行为 | `Files` |
 | normal | `<leader>fg` | workspace 根目录 grep，无 workspace 时保持原行为 | `Grep` |
 | normal | `<leader>fr` | recent picker，保持原行为 | `Recent` |
@@ -304,15 +313,19 @@ reset 也只影响当前 buffer。`hd` 的静态 desc 固定为 `Diff vs base`�
 
 ## 实现文件
 
-首轮实现落在以下代码和测试文件。设计文档本身不改动这些文件。
+实现落在以下代码和测试文件。设计文档本身不改动这些文件。
 
 | 文件 | 实际职责 |
 | --- | --- |
-| `nvim/fnl/workspace.fnl` | 新增。保存 tab 状态、注册 setup、Snacks adapter、搜索包装和仓库发现 |
-| `nvim/fnl/git-review.fnl` | 新增。保存仓库解析、Diffview 上下文、revision 构造和 gitsigns base 操作 |
-| `nvim/fnl/plugins/extras.fnl` | 注册 workspaces.nvim；接入 wrapper；调整 Git 与 gitsigns 键位及英文 desc |
-| `nvim/test/workspace_spec.lua` | 新增。覆盖状态、MRU 隔离、picker 参数和仓库发现 |
-| `nvim/test/review_spec.lua` | 扩展真实临时 Git 仓库的 Diffview、base 和暂存行为测试 |
+| `nvim/fnl/workspace.fnl` | 保存 tab 状态、Oil 目录注册、setup、Snacks adapter、搜索包装和仓库发现 |
+| `nvim/fnl/git-review.fnl` | 保存仓库解析、Diffview 上下文、revision 构造和 gitsigns base 操作 |
+| `nvim/fnl/plugins/git.fnl` | 新增。注册 gitsigns.nvim 和 diffview.nvim；接入 git-review wrapper 和 Git 键位 |
+| `nvim/fnl/plugins/workspace.fnl` | 新增。注册 oil.nvim 和 workspaces.nvim；接入 workspace wrapper 和 Oil 注册键位 |
+| `nvim/fnl/plugins/extras.fnl` | 保留 which-key、mini、Snacks、img-clip 和 remote 等通用插件 |
+| `nvim/fnl/plugins/init.fnl` | 按 ui、core、extras、git、workspace 顺序聚合 lazy spec |
+| `nvim/test/config_spec.lua` | 增加 git/workspace 模块注册与 workspaces.nvim commit 固定断言 |
+| `nvim/test/workspace_spec.lua` | 覆盖状态、Oil 目录注册、MRU 隔离、picker 参数和仓库发现 |
+| `nvim/test/review_spec.lua` | 覆盖真实临时 Git 仓库的 Diffview、base 和暂存行为测试 |
 
 不要修改 `nvim/fnl/basic.fnl`。leader 仍为 `<Space>`。
 不要修改 `nvim/fnl/plugins/core.fnl`。remote-ssh 的 LSP 禁用逻辑保持基线行为。
@@ -380,7 +393,10 @@ warm 重跑也沿用同一份配置副本，不重新复制另一个版本的配
 - 建两个 tab 打开不同工作区，检查两个 `tcd` 和 `vim.t.workspace_root` 各自独立。
 - 用两个独立 `NVIM_APPNAME` 进程写入工作区，检查两个数据文件路径和内容互不混用。
 - stub Snacks 的 `files` 和 `grep`，分别断言有根目录时传入 `cwd`，无根目录时无参数。
-- 检查 `<leader>fw`、`<leader>fW` 和 `<leader>fr`，并确认没有 `<leader>frw`。
+- 检查 `<leader>fw`、`<leader>W` 和 `<leader>fr`，确认没有 `<leader>fW` 和 `<leader>frw`。
+- 用本地 `oil://` buffer 调用真实 Oil API，注册浏览目录并检查 basename。
+- 断言 Oil 注册不打开 workspace，不改变 cwd、tab、workspace 或 Git 上下文。
+- 检查非 Oil、nil 和空路径只发出 WARN，不调用注册，也不回退到 cwd。
 - 检查 workspace picker 的 `<C-y>` 和通用 Snacks 的 `<C-t>` action。
 - 打开真实 workspace picker，断言目录条目有 `file`，内置预览无 `Item has no file` 错误。
 - 模拟 warn + return 和失效目录，断言失败时恢复原 tab、关闭新 tab 并发出 ERROR。
@@ -410,6 +426,8 @@ worktree 与 submodule 都验证 `.git` 文件路径。普通仓库验证 `.git`
 - 实测 `hs` 的可逆暂存、`hS` 的整文件暂存和 `hU` 的 index 重置。
 - `hU` 后读取 worktree，确认内容仍在。`hR` 后在临时仓库确认内容已丢弃。
 - 打开 Diffview 文件 panel，检查原生折叠及 stage、unstage、restore action 仍可调用。
+- Oil 浏览临时仓库时，`gH` 选中浏览仓库，而不是启动 cwd 的仓库。
+- Oil 浏览目录不在 Git worktree 时，`gH` 只发 ERROR，不打开 view；目录不可用时回退 cwd。
 - 运行原有 hunk、preview、remote connect 和无 LSP 回归测试。
 
 远程相关自动断言只覆盖 `NVIM_APPNAME` 下的 LSP 逻辑、`:connect` 命令和键位。
@@ -417,14 +435,14 @@ worktree 与 submodule 都验证 `.git` 文件路径。普通仓库验证 `.git`
 
 ### 隔离自动验证结果
 
-首轮隔离测试已有以下结果。数字来自测试程序的实际 `TEST PASS` 输出。
+隔离测试已有以下结果。数字来自测试程序的实际 `TEST PASS` 输出。
 
-- `review_spec.lua` cold start：`27 checks`。
-- `review_spec.lua` warm 重复运行：`27 checks`。
-- `workspace_spec.lua` cold start：`11 checks`。
-- `workspace_spec.lua` warm 重复运行：`11 checks`。
+- `review_spec.lua` cold start：`30 checks`。
+- `review_spec.lua` warm 重复运行：`30 checks`。
+- `workspace_spec.lua` cold start：`15 checks`。
+- `workspace_spec.lua` warm 重复运行：`15 checks`。
 
-测试覆盖真实键位 callback、真实 picker 预览和 Diffview panel action。
+测试覆盖真实键位 callback、真实 Oil 目录注册、picker 预览和 Diffview panel action。
 本轮没有执行真实 remote-ssh UI 验收。
 
 ## 真实 remote-ssh 验收
@@ -437,7 +455,8 @@ worktree 与 submodule 都验证 `.git` 文件路径。普通仓库验证 `.git`
 按以下顺序验收，并记录实际主机、工作区和 commit。
 
 1. 本地执行 `<leader>fw`，打开本地工作区。远端执行同键，打开远端工作区。
-2. 本地和远端各执行 `<leader>fW`，检查注册目录都是当前 tab 根目录。
+2. 本地和远端各在 Oil 中执行 `<leader>W`。只注册浏览目录，名称为目录名。
+   检查 cwd、tab 和 Git 上下文不变。离开 Oil 后执行同键，只提示且不注册。
 3. 两端各切换两次工作区，检查 MRU 顺序独立，路径不串端。
 4. 在两个 tab 打开不同工作区，执行 `ff` 和 `fg`，结果都局限于各自根目录。
 5. 清除活动工作区后，确认 `ff` 和 `fg` 与基线的无参数行为一致。
@@ -460,7 +479,7 @@ worktree 与 submodule 都验证 `.git` 文件路径。普通仓库验证 `.git`
 不要搬运另一端的 workspaces 数据文件，也不要同步 Mason 目录。
 
 先跑两个 headless 测试，再做真实 remote-ssh 验收。
-部署结果至少记录配置版本、插件可用性、测试条数和远端验收结论。
+部署结果至少记录配置版本、插件可用性、测试条数、Oil 注册行为和远端验收结论。
 
 回滚只恢复本次代码和测试文件，并删除本次新增的模块文件。
 配置恢复到 `c7272f56c742665461c49fb5460706a8373bc815` 后，新增键位和 wrapper 应全部失效。

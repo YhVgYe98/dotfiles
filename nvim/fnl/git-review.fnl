@@ -19,7 +19,12 @@
 
 (lambda current-repo []
   (let [name (vim.api.nvim_buf_get_name 0)
-        dir (if (= name "") (vim.fn.getcwd) (vim.fs.dirname (vim.fn.fnamemodify name ":p")))
+        dir (if (= vim.bo.filetype "oil")
+                (let [oil-dir (call-at :oil :get_current_dir 0)]
+                  (if (and oil-dir (not= oil-dir ""))
+                      oil-dir
+                      (vim.fn.getcwd)))
+                (if (= name "") (vim.fn.getcwd) (vim.fs.dirname (vim.fn.fnamemodify name ":p"))))
         repo (repo-at dir)]
     (when (not repo) (notify "Current buffer is not in a Git worktree"))
     repo))

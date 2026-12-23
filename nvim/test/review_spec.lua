@@ -598,12 +598,103 @@ check(':Gitsigns diff opens a real file tree with staged sections', function()
   vim.cmd.tabclose()
 end)
 
+local oil_fixtures = {}
+local function repo_toplevel(dir)
+  local res = vim.system({ 'git', '-C', dir, 'rev-parse', '--show-toplevel' }, { text = true }):wait()
+  expect(res.code == 0, 'git rev-parse failed in ' .. dir .. ': ' .. (res.stderr or ''))
+  return vim.uv.fs_realpath(vim.trim(res.stdout or ''))
+end
+local function open_oil(dir)
+  require('oil').open(dir)
+  expect(vim.wait(5000, function()
+    return vim.bo.filetype == 'oil' and vim.uv.fs_realpath(require('oil').get_current_dir(0) or '') == dir
+  end, 20), 'real Oil did not finish opening ' .. dir)
+end
+
+check('gH in Oil opens history of the browsed repository, not the launch cwd', function()
+  local oil_repo = vim.fn.tempname()
+  vim.fn.mkdir(oil_repo, 'p')
+  run({ 'git', '-C', oil_repo, 'init', '-q' })
+  vim.fn.writefile({ 'oil' }, oil_repo .. '/oil.txt')
+  run({ 'git', '-C', oil_repo, 'add', '.' })
+  run({ 'git', '-C', oil_repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'oil' })
+  oil_repo = vim.uv.fs_realpath(oil_repo)
+  table.insert(oil_fixtures, oil_repo)
+  local oil_top = repo_toplevel(oil_repo)
+  local cwd_top = repo_toplevel(vim.fn.getcwd())
+  expect(oil_top ~= cwd_top, 'Oil fixture must differ from the launch cwd repository')
+  use_source()
+  open_oil(oil_repo)
+  local origin = vim.api.nvim_get_current_tabpage()
+  map_callback(' gH')
+  local view = wait_review(origin)
+  local state = tab_state(view.tabpage)
+  expect(state.selected_repo == oil_top, 'Oil history selected the wrong repository: ' .. tostring(state.selected_repo))
+  expect(state.selected_repo ~= cwd_top, 'Oil history fell back to the launch cwd repository')
+  expect(state.review_source_buf == nil and state.review_source_file == nil, 'Oil repository history kept file context')
+  local loaded = vim.wait(5000, function()
+    return not view.panel.updating and #view.panel.entries > 0 and view.cur_entry and view.cur_entry.opened
+  end, 50)
+  expect(loaded, 'Oil repository history panel did not finish loading')
+  review.close()
+  expect(vim.api.nvim_get_current_tabpage() == origin, 'close did not restore the Oil origin tab')
+  use_source()
+end)
+
+check('gH in Oil outside a Git worktree only notifies without opening a view', function()
+  local plain = vim.fn.tempname()
+  vim.fn.mkdir(plain, 'p')
+  plain = vim.uv.fs_realpath(plain)
+  table.insert(oil_fixtures, plain)
+  use_source()
+  open_oil(plain)
+  local tabs = #vim.api.nvim_list_tabpages()
+  local original_notify = vim.notify
+  local notices = {}
+  vim.notify = function(message, level) table.insert(notices, { message = tostring(message), level = level }) end
+  local ok, err = pcall(map_callback, ' gH')
+  vim.notify = original_notify
+  expect(ok, 'gH outside a worktree raised: ' .. tostring(err))
+  expect(#notices == 1 and notices[1].level == vim.log.levels.ERROR
+    and notices[1].message == 'Current buffer is not in a Git worktree',
+    'expected one targeted ERROR notice: ' .. vim.inspect(notices))
+  expect(#vim.api.nvim_list_tabpages() == tabs, 'gH outside a worktree opened a tab')
+  expect(current_view() == nil, 'gH outside a worktree opened a Diffview view')
+  use_source()
+end)
+
+check('Oil without a usable directory falls back to cwd for gH', function()
+  use_source()
+  open_oil(oil_fixtures[1])
+  local cwd_top = repo_toplevel(vim.fn.getcwd())
+  local oil = require('oil')
+  local original_get_dir, original_cmd = oil.get_current_dir, vim.cmd
+  local calls = {}
+  local ok, err = pcall(function()
+    vim.cmd = function(command) table.insert(calls, command) end
+    oil.get_current_dir = function() return nil end
+    review['current-repository-history']()
+    oil.get_current_dir = function() return '' end
+    review['current-repository-history']()
+  end)
+  oil.get_current_dir, vim.cmd = original_get_dir, original_cmd
+  expect(ok, 'Oil cwd fallback raised: ' .. tostring(err))
+  expect(#calls == 2, 'expected two DiffviewFileHistory calls, got ' .. #calls)
+  for _, command in ipairs(calls) do
+    expect(command.cmd == 'DiffviewFileHistory', 'Oil fallback used the wrong command')
+    expect(command.args[1] == '-C' .. cwd_top and #command.args == 1,
+      'Oil fallback did not resolve the cwd repository: ' .. vim.inspect(command.args))
+  end
+  vim.wait(20)
+  use_source()
+end)
 check('NO_LSP disabling behavior remains in force', function()
   expect(require('utils')['lsp-enabled'] == false, 'LSP was unexpectedly enabled in isolated test')
 end)
 
 vim.wait(200)
 vim.fn.delete(root, "rf")
+for _, dir in ipairs(oil_fixtures) do vim.fn.delete(dir, "rf") end
 
 expect(expected_diffview_failures == 1, 'intentional Diffview failure notice count mismatch')
 expect(#unexpected_diffview_failures == 0, 'unexpected Diffview failures: ' .. table.concat(unexpected_diffview_failures, '; '))

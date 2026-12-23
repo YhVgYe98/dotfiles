@@ -15,11 +15,19 @@
   (call-at :workspaces :setup
     {:path (.. (vim.fn.stdpath :data) "/workspaces")
      :cd_type "tab"
-     :sort true
-     :mru_sort true
-     :auto_open false
+      :sort true
+      :mru_sort true
+      :auto_open false
      :auto_dir false
      :hooks {:open record-tab-context}}))
+
+(lambda add-oil-dir []
+  (if (not= vim.bo.filetype "oil")
+      (vim.notify "Add Oil Workspace: current buffer is not Oil" vim.log.levels.WARN)
+      (let [path (call-at :oil :get_current_dir 0)]
+        (if (and path (not= path ""))
+            (call-at :workspaces :add path)
+            (vim.notify "Add Oil Workspace: Oil directory is unavailable" vim.log.levels.WARN)))))
 
 (lambda picker-call [method]
   (if vim.t.workspace_root
@@ -133,6 +141,7 @@
         {:text label :repo repo :file repo}))))
 
 (set M.setup setup)
+(set M.add-oil-dir add-oil-dir)
 (set M.files files)
 (set M.grep grep)
 (set M.pick-workspaces pick-workspaces)

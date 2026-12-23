@@ -1,7 +1,5 @@
 (local {
-    : set-opts
     : mt
-    : req-at
     : call-at}
 (require :utils))
 
@@ -16,75 +14,6 @@
     :opts {}
     :keys [(mt ["<leader>?" #(call-at :which-key :show {:global false})]
            :desc "Buffer Local Keymaps (which-key)")]))
-
-;;;;;;;;;;;;;; directory ;;;;;;;;;;;;;;
-(set vim.g.loaded_netrw 1)
-(set vim.g.loaded_netrwPlugin 1)
-(table.insert PKG (mt
-    ["stevearc/oil.nvim"]
-    :lazy false
-    :dependencies ["nvim-mini/mini.icons" "nvim-tree/nvim-web-devicons"]
-    :cmd ["Oil"]
-    :keys [(mt ["-" "<cmd>Oil<cr>"] :desc "Open parent directory")]
-    :opts {:default_file_explorer true
-           :columns ["permissions" "size" "mtime" "icon"]}))
-
-;;;;;;;;;;;;;; git ;;;;;;;;;;;;;;
-;; Buffer-local maps require the current gitsigns on_attach API.
-(table.insert PKG (mt
-    ["lewis6991/gitsigns.nvim"]
-    :lazy true
-    :event "VeryLazy"
-    :opts {:word_diff true
-           :on_attach (lambda [buf]
-             (let [gs (require :gitsigns)
-                   map (lambda [mode lhs rhs desc]
-                         (vim.keymap.set mode lhs rhs
-                                         {:buffer buf :desc desc}))]
-               (map :n "]h" #(gs.nav_hunk :next) "Next hunk")
-               (map :n "[h" #(gs.nav_hunk :prev) "Prev hunk")
-               (map :n "<leader>hp" #(gs.preview_hunk_inline) "Preview hunk inline")
-               (map :n "<leader>hP" #(gs.preview_hunk) "Preview hunk float")
-               (map :n "<leader>hb" #(gs.blame_line) "Blame line")
-               (map :n "<leader>hd" #(gs.diffthis) "Diff vs base")
-               (map :n "<leader>hD" #(gs.diffthis "~1") "Diff vs ~1")
-               (map :n "<leader>hB" #(gs.reset_base false) "Reset diff base")
-               (map :n "<leader>hs" #(gs.stage_hunk) "Toggle hunk staging")
-               (map :n "<leader>hr" #(gs.reset_hunk) "Discard hunk")
-               (map :n "<leader>hu" #(gs.undo_stage_hunk) "Undo hunk staging")
-               (map :n "<leader>hS" #(gs.stage_buffer) "Stage buffer")
-               (map :n "<leader>hU" #(gs.reset_buffer_index) "Unstage buffer")
-               (map :n "<leader>hR" #(gs.reset_buffer) "Discard buffer changes")
-               (map :n "<leader>gS" "<cmd>Gitsigns diff<cr>" "Gitsigns diff")
-               (map :x "<leader>hs" #(gs.stage_hunk [(vim.fn.line ".") (vim.fn.line "v")]) "Toggle selection staging")
-               (map :x "<leader>hr" #(gs.reset_hunk [(vim.fn.line ".") (vim.fn.line "v")]) "Discard selection")))}))
-
-;; Repository-aware history and diff commands keep their context per tab.
-(table.insert PKG (mt
-    ["sindrets/diffview.nvim"]
-    :lazy true
-    :cmd ["DiffviewOpen" "DiffviewClose" "DiffviewFileHistory"
-          "DiffviewToggleFiles" "DiffviewFocusFiles" "DiffviewRefresh"]
-    :dependencies ["nvim-lua/plenary.nvim"]
-    :config #(call-at :git-review :setup)
-    :keys [(mt ["<leader>gr" #(call-at :git-review :select-repository)] :desc "Select Repository History")
-           (mt ["<leader>gd" #(call-at :git-review :diff)] :desc "Diff Workspace vs Index")
-           (mt ["<leader>gD" #(call-at :git-review :diff-upstream)] :desc "Diff Branch vs Upstream")
-           (mt ["<leader>gh" #(call-at :git-review :current-file-history)] :desc "Current File History")
-           (mt ["<leader>gH" #(call-at :git-review :current-repository-history)] :desc "Current Repository History")
-           (mt ["<leader>gq" #(call-at :git-review :close)] :desc "Close Diff and Return")]))
-
-;;;;;;;;;;;;;; workspaces ;;;;;;;;;;;;;;
-(table.insert PKG (mt
-    ["natecraddock/workspaces.nvim"]
-    :commit "55a1eb6f5b72e07ee8333898254e113e927180ca"
-    :lazy true
-    :event "VeryLazy"
-    :cmd ["WorkspacesAdd" "WorkspacesRemove" "WorkspacesRename"
-          "WorkspacesList" "WorkspacesOpen"]
-    :config #(call-at :workspace :setup)
-    :keys [(mt ["<leader>fw" #(call-at :workspace :pick-workspaces)] :desc "Workspaces")
-           (mt ["<leader>fW" "<cmd>WorkspacesAdd<cr>"] :desc "Add Workspace")]))
 
 ;;;;;;;;;;;;;; utils ;;;;;;;;;;;;;;
 (table.insert PKG (mt

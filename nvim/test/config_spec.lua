@@ -74,6 +74,28 @@ check("R14: merged tree-sitter config includes the tsx parser", function()
   expect(opts and contains(opts.ensure_installed, "tsx"), "tsx is absent from merged lazy opts")
 end)
 
+check("git and workspace specs register through their own modules", function()
+  local function repos(specs)
+    local by_name = {}
+    for _, spec in ipairs(specs) do
+      if type(spec) == "table" and type(spec[1]) == "string" then by_name[spec[1]] = spec end
+    end
+    return by_name
+  end
+  local git_repos = repos(require("plugins.git"))
+  local workspace_repos = repos(require("plugins.workspace"))
+  expect(git_repos["lewis6991/gitsigns.nvim"] and git_repos["sindrets/diffview.nvim"],
+    "plugins.git must declare gitsigns.nvim and diffview.nvim")
+  expect(workspace_repos["stevearc/oil.nvim"] and workspace_repos["natecraddock/workspaces.nvim"],
+    "plugins.workspace must declare oil.nvim and workspaces.nvim")
+  local pinned = "55a1eb6f5b72e07ee8333898254e113e927180ca"
+  expect(workspace_repos["natecraddock/workspaces.nvim"].commit == pinned, "workspaces.nvim lost its commit pin")
+  for _, name in ipairs({ "gitsigns.nvim", "diffview.nvim", "oil.nvim", "workspaces.nvim" }) do
+    expect(lazy_config.plugins[name], name .. " was not registered by lazy")
+  end
+  expect(lazy_config.plugins["workspaces.nvim"].commit == pinned, "lazy did not keep the workspaces.nvim commit pin")
+end)
+
 check("R11: lazy creates an executable Python venv key with English desc", function()
   local file = fixture .. "/new_config_spec.py"
   vim.cmd("edit " .. vim.fn.fnameescape(file))

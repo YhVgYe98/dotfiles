@@ -55,6 +55,30 @@ vim.api.nvim_exec_autocmds('User', { pattern = 'VeryLazy' })
 local workspace = require('workspace')
 local workspaces = require('workspaces')
 local snacks = require('snacks.picker')
+local oil = require('oil')
+
+local function with_buffer(name, filetype, fn)
+  local origin = vim.api.nvim_get_current_buf()
+  local buf = vim.api.nvim_create_buf(false, true)
+  local ok, err = xpcall(function()
+    vim.api.nvim_buf_set_name(buf, name)
+    vim.api.nvim_set_current_buf(buf)
+    vim.bo[buf].filetype = filetype
+    fn(buf)
+  end, debug.traceback)
+  local restore_ok, restore_err = pcall(vim.api.nvim_set_current_buf, origin)
+  local delete_ok, delete_err = true, nil
+  if vim.api.nvim_buf_is_valid(buf) then
+    delete_ok, delete_err = pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  end
+  expect(restore_ok, 'failed to restore the original buffer: ' .. tostring(restore_err))
+  expect(delete_ok, 'failed to delete the test buffer: ' .. tostring(delete_err))
+  if not ok then error(err, 0) end
+end
+
+local function with_oil_buffer(dir, fn)
+  with_buffer('oil://' .. vim.fn.fnamemodify(dir, ':p'), 'oil', fn)
+end
 
 check('workspace setup uses isolated MRU and tab-local directories', function()
   local original = workspaces.setup
@@ -81,6 +105,145 @@ check('registration stores only explicit workspace roots', function()
   for _, item in ipairs(list) do
     expect(vim.tbl_contains({ root_a, root_b }, (item.path:gsub('/$', ''))), 'unexpected registration ' .. item.path)
   end
+end)
+
+local oil_roots = {}
+check('Oil keymap registers the real Oil directory with its basename', function()
+  local oil_root = tmpdir()
+  table.insert(oil_roots, oil_root)
+  local before = #workspaces.get()
+  with_oil_buffer(oil_root, function(buf)
+    local current_dir = oil.get_current_dir(buf)
+    expect(current_dir ~= nil and vim.uv.fs_realpath(current_dir) == oil_root,
+      'real Oil API did not return the controlled directory')
+    local map = vim.fn.maparg(' W', 'n', false, true)
+    expect(type(map.callback) == 'function', '<leader>W does not call the workspace wrapper')
+    map.callback()
+  end)
+  local list = workspaces.get()
+  expect(#list == before + 1, 'real Oil registration did not add exactly one workspace')
+  local registered
+  for _, item in ipairs(list) do
+    local path = item.path and vim.uv.fs_realpath(item.path)
+    if path == oil_root then registered = item end
+  end
+  expect(registered ~= nil, 'Oil browsing directory was not registered')
+  expect(registered.name == vim.fn.fnamemodify(oil_root, ':t'),
+    'Oil workspace name is not the directory basename: ' .. tostring(registered.name))
+end)
+
+check('Oil registration preserves cwd, tab, workspace and Git context', function()
+  local oil_root = tmpdir()
+  table.insert(oil_roots, oil_root)
+  local context_keys = { 'workspace_name', 'workspace_root', 'workspace_repos', 'selected_repo' }
+  local previous_context = {}
+  local expected_context = {
+    workspace_name = 'existing-context',
+    workspace_root = root_a,
+    workspace_repos = { root_a, root_b },
+    selected_repo = root_b,
+  }
+  for _, key in ipairs(context_keys) do
+    previous_context[key] = vim.t[key]
+    vim.t[key] = expected_context[key]
+  end
+  local origin_tab = vim.api.nvim_get_current_tabpage()
+  local origin_buf = vim.api.nvim_get_current_buf()
+  local origin_cwd = vim.fn.getcwd()
+  local tab_count = #vim.api.nvim_list_tabpages()
+  local before = #workspaces.get()
+  local original_open = workspaces.open
+  local open_calls = 0
+  local ok, err = xpcall(function()
+    workspaces.open = function() open_calls = open_calls + 1 end
+    with_oil_buffer(oil_root, function() workspace['add-oil-dir']() end)
+    expect(#workspaces.get() == before + 1, 'context test did not register the Oil directory')
+    expect(open_calls == 0, 'Oil registration automatically opened a workspace')
+    expect(vim.api.nvim_get_current_tabpage() == origin_tab, 'Oil registration changed the current tab')
+    expect(#vim.api.nvim_list_tabpages() == tab_count, 'Oil registration created or closed a tab')
+    expect(vim.api.nvim_get_current_buf() == origin_buf, 'Oil registration did not restore the buffer')
+    expect(vim.fn.getcwd() == origin_cwd, 'Oil registration changed cwd')
+    for _, key in ipairs(context_keys) do
+      expect(vim.deep_equal(vim.t[key], expected_context[key]), 'Oil registration changed ' .. key)
+    end
+  end, debug.traceback)
+  workspaces.open = original_open
+  for _, key in ipairs(context_keys) do vim.t[key] = previous_context[key] end
+  if not ok then error(err, 0) end
+end)
+
+check('non-Oil buffers warn without calling Oil or registering cwd', function()
+  with_buffer('workspace-add-oil-non-oil', 'lua', function()
+    local original_get_dir = oil.get_current_dir
+    local original_add = workspaces.add
+    local original_notify = vim.notify
+    local before = workspaces.get()
+    local get_calls, add_calls = 0, 0
+    local notices = {}
+    local ok, err = xpcall(function()
+      oil.get_current_dir = function()
+        get_calls = get_calls + 1
+        return vim.fn.getcwd()
+      end
+      workspaces.add = function() add_calls = add_calls + 1 end
+      vim.notify = function(message, level)
+        table.insert(notices, { message = tostring(message), level = level })
+      end
+      workspace['add-oil-dir']()
+      expect(get_calls == 0, 'non-Oil buffer called oil.get_current_dir')
+      expect(add_calls == 0, 'non-Oil buffer called workspaces.add')
+      expect(vim.deep_equal(workspaces.get(), before), 'non-Oil buffer changed registrations')
+      expect(#notices == 1 and notices[1].level == vim.log.levels.WARN,
+        'non-Oil buffer did not emit exactly one WARN')
+      expect(notices[1].message == 'Add Oil Workspace: current buffer is not Oil',
+        'unexpected non-Oil warning: ' .. tostring(notices[1].message))
+    end, debug.traceback)
+    oil.get_current_dir = original_get_dir
+    workspaces.add = original_add
+    vim.notify = original_notify
+    if not ok then error(err, 0) end
+  end)
+end)
+
+check('nil or empty Oil paths warn without registration or cwd fallback', function()
+  local oil_root = tmpdir()
+  table.insert(oil_roots, oil_root)
+  with_oil_buffer(oil_root, function()
+    local original_get_dir = oil.get_current_dir
+    local original_add = workspaces.add
+    local original_notify = vim.notify
+    local before = workspaces.get()
+    local get_calls, add_calls = 0, 0
+    local notices = {}
+    local returned_path
+    local ok, err = xpcall(function()
+      oil.get_current_dir = function()
+        get_calls = get_calls + 1
+        return returned_path
+      end
+      workspaces.add = function() add_calls = add_calls + 1 end
+      vim.notify = function(message, level)
+        table.insert(notices, { message = tostring(message), level = level })
+      end
+      returned_path = nil
+      workspace['add-oil-dir']()
+      returned_path = ''
+      workspace['add-oil-dir']()
+      expect(get_calls == 2, 'Oil path branches did not call the Oil API twice')
+      expect(add_calls == 0, 'nil or empty Oil path called workspaces.add')
+      expect(vim.deep_equal(workspaces.get(), before), 'nil or empty Oil path changed registrations')
+      expect(#notices == 2, 'nil or empty Oil path did not emit two warnings')
+      for _, notice in ipairs(notices) do
+        expect(notice.level == vim.log.levels.WARN, 'Oil path warning level mismatch')
+        expect(notice.message == 'Add Oil Workspace: Oil directory is unavailable',
+          'unexpected Oil path warning: ' .. notice.message)
+      end
+    end, debug.traceback)
+    oil.get_current_dir = original_get_dir
+    workspaces.add = original_add
+    vim.notify = original_notify
+    if not ok then error(err, 0) end
+  end)
 end)
 
 check('workspace state and tcd are independent per tab', function()
@@ -144,11 +307,12 @@ check('files and grep preserve zero-argument behavior without a workspace', func
 end)
 
 check('workspace keymaps and Trouble action remain distinct', function()
-  for lhs, desc in pairs({ [' fw'] = 'Workspaces', [' fW'] = 'Add Workspace', [' ff'] = 'Files', [' fg'] = 'Grep', [' fr'] = 'Recent' }) do
+  for lhs, desc in pairs({ [' fw'] = 'Workspaces', [' W'] = 'Add Oil Workspace', [' ff'] = 'Files', [' fg'] = 'Grep', [' fr'] = 'Recent' }) do
     local map = vim.fn.maparg(lhs, 'n', false, true)
     expect(not vim.tbl_isempty(map), lhs .. ' is not mapped')
     expect(map.desc == desc, lhs .. ' desc: ' .. tostring(map.desc))
   end
+  expect(vim.fn.maparg(' fW', 'n') == '', '<leader>fW must be unmapped')
   expect(vim.fn.maparg(' frw', 'n') == '', '<leader>frw must not exist')
   local keys = require('snacks.picker.config').get().win.input.keys
   local trouble = keys['<C-T>'] or keys['<C-t>'] or keys['<c-t>']
@@ -311,6 +475,7 @@ check('repository discovery handles root, nested, worktree, submodule and bare r
 end)
 
 for _, dir in ipairs({ fixture, sub_source, root_a, root_b }) do vim.fn.delete(dir, 'rf') end
+for _, dir in ipairs(oil_roots) do vim.fn.delete(dir, 'rf') end
 clear_workspace_records()
 if #fail == 0 then
   print(('TEST PASS: %d checks'):format(pass))

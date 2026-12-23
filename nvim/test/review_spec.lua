@@ -1,5 +1,4 @@
 -- nvim/test/review_spec.lua
--- Complete isolated XDG/config/Fennel startup: see nvim/doc/workspace-git.md#Headless-隔离.
 -- Git review 相关配置的行为测试 (fugitive + flog + vim-gitgutter)。
 -- 运行: nvim --headless -u <隔离副本>/init.lua -c 'luafile test/review_spec.lua' -c 'qa!'
 -- 有任何一条失败, 退出码为 1。

@@ -84,15 +84,19 @@ check("git and workspace specs register through their own modules", function()
   end
   local git_repos = repos(require("plugins.git"))
   local workspace_repos = repos(require("plugins.workspace"))
-  expect(git_repos["lewis6991/gitsigns.nvim"] and git_repos["sindrets/diffview.nvim"],
-    "plugins.git must declare gitsigns.nvim and diffview.nvim")
+  expect(git_repos["tpope/vim-fugitive"] and git_repos["rbong/vim-flog"] and git_repos["airblade/vim-gitgutter"],
+    "plugins.git must declare vim-fugitive, vim-flog and vim-gitgutter")
+  expect(git_repos["lewis6991/gitsigns.nvim"] == nil and git_repos["sindrets/diffview.nvim"] == nil,
+    "plugins.git must no longer declare gitsigns.nvim or diffview.nvim")
   expect(workspace_repos["stevearc/oil.nvim"] and workspace_repos["natecraddock/workspaces.nvim"],
     "plugins.workspace must declare oil.nvim and workspaces.nvim")
   local pinned = "55a1eb6f5b72e07ee8333898254e113e927180ca"
   expect(workspace_repos["natecraddock/workspaces.nvim"].commit == pinned, "workspaces.nvim lost its commit pin")
-  for _, name in ipairs({ "gitsigns.nvim", "diffview.nvim", "oil.nvim", "workspaces.nvim" }) do
+  for _, name in ipairs({ "vim-fugitive", "vim-flog", "vim-gitgutter", "oil.nvim", "workspaces.nvim" }) do
     expect(lazy_config.plugins[name], name .. " was not registered by lazy")
   end
+  expect(lazy_config.plugins["gitsigns.nvim"] == nil and lazy_config.plugins["diffview.nvim"] == nil,
+    "lazy still registers gitsigns.nvim or diffview.nvim")
   expect(lazy_config.plugins["workspaces.nvim"].commit == pinned, "lazy did not keep the workspaces.nvim commit pin")
 end)
 

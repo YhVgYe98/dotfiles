@@ -536,7 +536,8 @@ check('remote picker confirm and C-y write the request before ssh connect', func
       expect(write_cmd:find('mkdir -p', 1, true) and write_cmd:find('cat >', 1, true)
         and write_cmd:find('.workspace-request', 1, true), 'request write command mismatch: ' .. write_cmd)
       expect(write_cmd:find('umask 077', 1, true) and write_cmd:find('mktemp', 1, true)
-        and write_cmd:find('mv -f', 1, true), 'request write is not atomic/private: ' .. write_cmd)
+        and write_cmd:find('ln ', 1, true) and write_cmd:find('trap', 1, true),
+        'request write is not atomic/private/pending-safe: ' .. write_cmd)
       expect(write_call.opts.text == true, 'request write is not text mode')
       local request = vim.json.decode(write_call.opts.stdin)
       expect(request.name == 'phobosX' and request.path == remote_item.path and request.host == 'server',
@@ -978,6 +979,133 @@ check('remote connect failure cleans up only its own request', function()
   if not ok then error(err, 0) end
   expect(#notices == 1 and notices[1].level == vim.log.levels.ERROR,
     'connect failure did not emit one ERROR: ' .. vim.inspect(notices))
+end)
+
+check('remote request write command rejects pending requests and symlinked data dirs', function()
+  local original_get, original_pick = workspaces.get, snacks.pick
+  local original_cmd, original_notify = vim.cmd, vim.notify
+  local opts, write_cmd = nil, nil
+  local remote_item = {
+    name = 'phobosX', path = '/home/zhengye.yang/phobosX', host = 'server', remote = true,
+    text = '[server] phobosX  /home/zhengye.yang/phobosX', file = '/home/zhengye.yang/phobosX',
+  }
+  local ok, err = xpcall(function()
+    workspaces.get = function() return {} end
+    snacks.pick = function(o) opts = o end
+    vim.notify = function() end
+    vim.cmd = function() end
+    stub_ssh(function(call)
+      write_cmd = call.args[#call.args]
+      return { code = 0, stdout = '', stderr = '' }
+    end, function()
+      map_callback(' fw')()
+      opts.confirm.action({ close = function() end }, remote_item)
+      expect(vim.wait(2000, function() return write_cmd ~= nil end, 10), 'write command was not captured')
+    end)
+  end, debug.traceback)
+  workspaces.get, snacks.pick, vim.cmd, vim.notify = original_get, original_pick, original_cmd, original_notify
+  if not ok then error(err, 0) end
+  expect(write_cmd, 'missing write command')
+  expect(write_cmd:find('ln ', 1, true) and write_cmd:find('trap', 1, true),
+    'write command lacks atomic link/trap: ' .. write_cmd)
+  local xdg = tmpdir()
+  local function run_write(data_home, payload)
+    local env = vim.tbl_extend('force', vim.fn.environ(), { XDG_DATA_HOME = data_home })
+    return vim.system({ 'sh', '-c', write_cmd }, { env = env, stdin = payload, text = true }):wait()
+  end
+  local payload1 = '{"name":"one","path":"/tmp/one","host":"server"}'
+  local payload2 = '{"name":"two","path":"/tmp/two","host":"server"}'
+  local first = run_write(xdg, payload1)
+  expect(first.code == 0, 'write command failed: ' .. vim.inspect(first))
+  local req = xdg .. '/nvim-remote/.workspace-request'
+  expect(vim.fn.readfile(req)[1] == payload1, 'request payload mismatch')
+  local dir_stat = vim.uv.fs_stat(xdg .. '/nvim-remote')
+  local file_stat = vim.uv.fs_stat(req)
+  expect(dir_stat and (dir_stat.mode % 512) == 448, 'request directory is not 0700: ' .. vim.inspect(dir_stat))
+  expect(file_stat and (file_stat.mode % 512) == 384, 'request file is not 0600: ' .. vim.inspect(file_stat))
+  local second = run_write(xdg, payload2)
+  expect(second.code == 2, 'pending request write was not rejected: ' .. vim.inspect(second))
+  expect(vim.fn.readfile(req)[1] == payload1, 'pending request was overwritten')
+
+  local xdg2, victim = tmpdir(), tmpdir()
+  expect(vim.uv.fs_chmod(victim, 493), 'could not chmod victim directory')
+  expect(vim.uv.fs_symlink(victim, xdg2 .. '/nvim-remote'), 'could not create data-dir symlink')
+  local third = run_write(xdg2, payload2)
+  expect(third.code == 3, 'symlinked data dir was not rejected: ' .. vim.inspect(third))
+  local victim_stat = vim.uv.fs_stat(victim)
+  expect(victim_stat and (victim_stat.mode % 512) == 493, 'symlink target permissions changed: ' .. vim.inspect(victim_stat))
+  expect(vim.uv.fs_stat(victim .. '/.workspace-request') == nil, 'request was written through symlinked data dir')
+
+  vim.uv.fs_unlink(xdg2 .. '/nvim-remote')
+  vim.fn.delete(xdg, 'rf')
+  vim.fn.delete(xdg2, 'rf')
+  vim.fn.delete(victim, 'rf')
+end)
+
+check('remote pending request warns and skips connect', function()
+  local original_get, original_pick = workspaces.get, snacks.pick
+  local original_cmd, original_notify = vim.cmd, vim.notify
+  local opts, notices, events = nil, {}, {}
+  local remote_item = {
+    name = 'phobosX', path = '/home/zhengye.yang/phobosX', host = 'server', remote = true,
+    text = '[server] phobosX  /home/zhengye.yang/phobosX', file = '/home/zhengye.yang/phobosX',
+  }
+  local ok, err = xpcall(function()
+    workspaces.get = function() return {} end
+    snacks.pick = function(o) opts = o end
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    vim.cmd = function(cmd) table.insert(events, tostring(cmd)) end
+    stub_ssh(function() return { code = 2, stdout = '', stderr = '' } end, function()
+      map_callback(' fw')()
+      opts.confirm.action({ close = function() end }, remote_item)
+      expect(vim.wait(2000, function() return #notices >= 1 end, 10), 'pending request did not notify')
+      vim.wait(50)
+    end)
+  end, debug.traceback)
+  workspaces.get, snacks.pick, vim.cmd, vim.notify = original_get, original_pick, original_cmd, original_notify
+  if not ok then error(err, 0) end
+  expect(#events == 0, 'pending request attempted connect: ' .. vim.inspect(events))
+  expect(#notices == 1 and notices[1].level == vim.log.levels.WARN,
+    'pending request did not warn: ' .. vim.inspect(notices))
+  expect(notices[1].message:find('pending', 1, true) ~= nil,
+    'pending warning did not explain pending request: ' .. notices[1].message)
+end)
+
+check('workspace registration and rename reject newline paths and names', function()
+  local a = tmpdir()
+  table.insert(oil_roots, a)
+  workspaces.add(a, 'newline-safe')
+  local bad_path = tmpdir() .. '/bad\npath'
+  vim.fn.mkdir(bad_path, 'p')
+  table.insert(oil_roots, bad_path)
+  local notices = {}
+  local original_notify = vim.notify
+  vim.notify = function(message, level)
+    table.insert(notices, { message = tostring(message), level = level })
+  end
+  local ok, err = xpcall(function()
+    workspaces.add(bad_path)
+    workspaces.add(a, 'bad\nname')
+    workspaces.rename('newline-safe', 'bad\nname')
+  end, debug.traceback)
+  vim.notify = original_notify
+  if not ok then error(err, 0) end
+  expect(#notices == 3 and notices[1].level == vim.log.levels.WARN
+    and notices[2].level == vim.log.levels.WARN and notices[3].level == vim.log.levels.WARN,
+    'newline registration did not warn: ' .. vim.inspect(notices))
+  for _, notice in ipairs(notices) do
+    expect(notice.message:find('newline', 1, true) ~= nil or notice.message:find('换行', 1, true) ~= nil,
+      'newline rejection warning unclear: ' .. notice.message)
+  end
+  local found_safe = false
+  for _, item in ipairs(workspaces.get()) do
+    expect(not item.name:find('\n', 1, true) and not item.path:find('\n', 1, true),
+      'newline workspace reached registry: ' .. vim.inspect(item))
+    if item.name == 'newline-safe' then found_safe = true end
+  end
+  expect(found_safe, 'existing safe workspace was lost after rejected newline registration')
 end)
 
 for _, dir in ipairs({ fixture, sub_source, root_a, root_b }) do vim.fn.delete(dir, 'rf') end

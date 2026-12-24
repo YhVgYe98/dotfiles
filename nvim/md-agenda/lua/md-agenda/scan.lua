@@ -26,7 +26,7 @@ local function path_basename(path)
   return trimmed:match("([^/]*)$") or ""
 end
 
-local function fast_expand(path)
+local function literal_expand(path)
   local expanded = path
   if expanded == "~" or expanded:sub(1, 2) == "~/" then
     local home = vim.uv.os_homedir() or vim.env.HOME or ""
@@ -41,12 +41,7 @@ end
 
 function M.canonical_path(path)
   if type(path) ~= "string" or path == "" then return path end
-  local expanded
-  if vim.in_fast_event() then
-    expanded = fast_expand(path)
-  else
-    expanded = vim.fn.fnamemodify(vim.fn.expand(path), ":p")
-  end
+  local expanded = literal_expand(path)
   local real = vim.uv.fs_realpath(expanded)
   if real then return real end
   local suffix = {}

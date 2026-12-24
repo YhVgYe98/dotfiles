@@ -927,6 +927,112 @@ check("unloaded CRLF sources preserve CRLF line endings", function()
     "unloaded CRLF write changed EOL: " .. vim.inspect(read_bytes(src)))
 end)
 
+check("literal metacharacter paths are never expanded during scan or writeback", function()
+  local dir = new_case()
+  local names = { "money$100.md", "note[1].md", "a?b.md", "back\\slash.md" }
+  local siblings = { ["money$100.md"] = "money.md", ["note[1].md"] = "note1.md", ["a?b.md"] = "a1b.md" }
+  for _, name in ipairs(names) do
+    write(dir .. "/" .. name, { "# [ ][2026-01-01] " .. name .. " task", "body" })
+    expect(scan.canonical_path(dir .. "/" .. name) == dir .. "/" .. name,
+      "literal path was expanded: " .. name .. " -> " .. scan.canonical_path(dir .. "/" .. name))
+    if siblings[name] then
+      write(dir .. "/" .. siblings[name], { "# sibling " .. siblings[name] })
+    end
+  end
+  bulk.open(" ")
+  local buf = vim.api.nvim_get_current_buf()
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local edited = {}
+  for i, line in ipairs(lines) do
+    for _, name in ipairs(names) do
+      if line:find(name .. " task", 1, true) then
+        lines[i] = "# [ ][2026-01-01] " .. name .. " edited"
+        edited[name] = true
+      end
+    end
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  expect(vim.tbl_count(edited) == #names, "not all literal tasks rendered: " .. vim.inspect(edited))
+  expect(bulk.writeback(buf) == true,
+    "literal metacharacter writeback failed: " .. vim.inspect(notifications))
+  for _, name in ipairs(names) do
+    local content = read(dir .. "/" .. name)
+    expect(contains(content, name .. " edited"),
+      "literal source was not edited in place: " .. name .. " " .. vim.inspect(content))
+    if siblings[name] then
+      local sibling = read(dir .. "/" .. siblings[name])
+      expect(#sibling == 1 and sibling[1] == "# sibling " .. siblings[name],
+        "writeback moved content into expanded sibling: " .. vim.inspect(sibling))
+    end
+  end
+end)
+
+check("hardlink aliases are rejected before any writeback", function()
+  local dir = new_case()
+  local a = dir .. "/hard-a.md"
+  local b = dir .. "/hard-b.md"
+  local task_a = "# [ ][2026-01-01] Hard alpha"
+  write(a, { task_a })
+  expect(uv.fs_link(a, b), "could not create hardlink")
+  bulk.open(" ")
+  local buf = vim.api.nvim_get_current_buf()
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  for i, line in ipairs(lines) do
+    if line:find("Hard alpha", 1, true) then
+      lines[i] = "# [ ][2026-01-01] Hard edited"
+    end
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  expect(bulk.writeback(buf) == false, "hardlink alias writeback unexpectedly succeeded")
+  expect(read(a)[1] == task_a, "hardlink writeback modified source despite abort")
+  local saw_error = false
+  for _, notice in ipairs(notifications) do
+    if notice.level == vim.log.levels.ERROR and notice.message:find("硬链接", 1, true) then saw_error = true end
+  end
+  expect(saw_error, "hardlink abort did not explain alias: " .. vim.inspect(notifications))
+end)
+
+check("partial template overrides merge while entries without templates are rejected", function()
+  new_case()
+  notifications = {}
+  config.setup({ templates = { default = { desc = "Custom" } } })
+  local cfg = config.get()
+  expect(cfg.templates.default.desc == "Custom" and cfg.templates.default.template == "# [ ][%^{from}] %?",
+    "partial template override was dropped: " .. vim.inspect(cfg.templates))
+  expect(#notifications == 0, "partial template override warned: " .. vim.inspect(notifications))
+  notifications = {}
+  config.setup({ templates = { custom = { desc = "Missing template" } } })
+  cfg = config.get()
+  expect(cfg.templates.custom == nil, "template without template field was accepted: " .. vim.inspect(cfg.templates))
+  local saw_warning = false
+  for _, notice in ipairs(notifications) do
+    if notice.level == vim.log.levels.WARN and notice.message:find("template", 1, true) then saw_warning = true end
+  end
+  expect(saw_warning, "template missing template field did not warn: " .. vim.inspect(notifications))
+end)
+
+check("capture named placeholders accept identifier characters", function()
+  new_case()
+  local original_input_text = ui.input_text
+  local prompts = {}
+  local out, cursor
+  local ok, err = xpcall(function()
+    ui.input_text = function(name, cb)
+      table.insert(prompts, name)
+      cb("value-" .. name)
+    end
+    capture.render("# [ ][%^{project_name}] %^{project-name} %?", function(text, cur)
+      out, cursor = text, cur
+    end)
+  end, debug.traceback)
+  ui.input_text = original_input_text
+  if not ok then error(err, 0) end
+  expect(vim.deep_equal(prompts, { "project_name", "project-name" }),
+    "named placeholders were not prompted: " .. vim.inspect(prompts))
+  expect(out == "# [ ][value-project_name] value-project-name " and cursor == #out + 1,
+    "named placeholder render mismatch: " .. vim.inspect({ out = out, cursor = cursor }))
+end)
+
 check("bulk delete confirms large deletions and backs up sources first", function()
   local dir = new_case()
   local a = dir .. "/a.md"

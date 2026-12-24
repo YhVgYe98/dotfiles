@@ -315,6 +315,8 @@
       (let [scratch (scratch-buffer nil)]
         (pcall vim.api.nvim_win_set_buf keep scratch)))))
 
+(var sync-diff-maps nil)
+
 (lambda close-diff []
   (let [diff vim.t.commit_review_diff]
     (when diff
@@ -322,17 +324,24 @@
         (var closed false)
         (var close-err nil)
         (if multi
-            (let [(ok err) (pcall #(vim.cmd "tabclose"))]
-              (set closed ok)
-              (set close-err err))
-            (do
-              (close-diff-single-tab diff)
-              (set closed true)))
-        (if closed
             (do
               (each [_ buf (ipairs (or diff.buffers []))]
                 (restore-buffer-maps buf))
               (tset vim.t :commit_review_diff nil)
+              (let [(ok err) (pcall #(vim.cmd "tabclose"))]
+                (set closed ok)
+                (set close-err err)
+                (when (not ok)
+                  (tset vim.t :commit_review_diff diff)
+                  (sync-diff-maps))))
+            (do
+              (close-diff-single-tab diff)
+              (each [_ buf (ipairs (or diff.buffers []))]
+                (restore-buffer-maps buf))
+              (tset vim.t :commit_review_diff nil)
+              (set closed true)))
+        (if closed
+            (do
               (let [overview (and diff.overview_tab (vim.api.nvim_tabpage_is_valid diff.overview_tab)
                                   diff.overview_tab)
                     origin (and diff.origin_tab (vim.api.nvim_tabpage_is_valid diff.origin_tab)
@@ -355,27 +364,32 @@
           (vim.keymap.set :n lhs close-diff {:buffer buf :desc desc})))
       (tset installed-maps buf saved))))
 
-(lambda sync-diff-maps []
-  (let [diff vim.t.commit_review_diff
-        current-tab (vim.api.nvim_get_current_tabpage)
-        active (and diff (= diff.tab current-tab) diff.buffers)
-        desired {}]
-    (when active
-      (each [_ buf (ipairs diff.buffers)]
-        (tset desired buf true)))
-    (let [stale []]
-      (each [buf _ (pairs installed-maps)]
-        (when (not (. desired buf))
-          (table.insert stale buf)))
-      (each [_ buf (ipairs stale)]
-        (restore-buffer-maps buf)))
-    (when active
-      (each [_ buf (ipairs diff.buffers)]
-        (install-buffer-maps buf)))))
+(set sync-diff-maps
+  (lambda []
+    (let [diff vim.t.commit_review_diff
+          current-tab (vim.api.nvim_get_current_tabpage)
+          active (and diff (= diff.tab current-tab) diff.buffers)
+          desired {}]
+      (when active
+        (each [_ buf (ipairs diff.buffers)]
+          (tset desired buf true)))
+      (let [stale []]
+        (each [buf _ (pairs installed-maps)]
+          (when (not (. desired buf))
+            (table.insert stale buf)))
+        (each [_ buf (ipairs stale)]
+          (restore-buffer-maps buf)))
+      (when active
+        (each [_ buf (ipairs diff.buffers)]
+          (install-buffer-maps buf))))))
 
 (let [group (vim.api.nvim_create_augroup "commit-review-diff-maps" {:clear true})]
   (vim.api.nvim_create_autocmd ["TabEnter" "WinEnter"]
     {:group group :callback sync-diff-maps}))
+
+(lambda check-diff-path [path]
+  (when (or (path:find "\n" 1 true) (path:find "\r" 1 true))
+    (error "Cannot open diff for a filename containing a newline")))
 
 (fn place-side [win side]
   (if (or (not side) side.empty)
@@ -385,9 +399,13 @@
       side.worktree
       (vim.api.nvim_win_set_buf win side.worktree)
       side.index
-      (vim.cmd (.. "Gedit " (vim.fn.fnameescape (.. ":" side.path))))
+      (do
+        (check-diff-path side.path)
+        (vim.cmd (.. "Gedit " (vim.fn.fnameescape (.. ":" side.path)))))
       side.rev
-      (vim.cmd (.. "Gedit " (vim.fn.fnameescape (.. side.rev ":" side.path))))
+      (do
+        (check-diff-path side.path)
+        (vim.cmd (.. "Gedit " (vim.fn.fnameescape (.. side.rev ":" side.path)))))
       (error (.. "invalid diff side: " (vim.inspect side)))))
 
 (lambda open-pair [opts]

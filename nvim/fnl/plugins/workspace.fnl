@@ -21,10 +21,15 @@
 (local remote-read-command
   (.. "sh -c 'd=\"" remote-dir "\"; if [ -f \"$d/workspaces\" ]; then cat \"$d/workspaces\"; fi'"))
 (local remote-write-command
-  (.. "sh -c 'umask 077; d=\"" remote-dir "\"; mkdir -p \"$d\" || exit 1; chmod 700 \"$d\" 2>/dev/null || true; tmp=$(mktemp \"$d/" request-filename ".XXXXXX\") || exit 1; cat > \"$tmp\" && mv -f \"$tmp\" \"$d/" request-filename "\" || { rm -f \"$tmp\"; exit 1; }'"))
+  (.. "sh -c 'umask 077; d=\"" remote-dir "\"; if [ -L \"$d\" ]; then exit 3; fi; if [ -e \"$d\" ] && [ ! -d \"$d\" ]; then exit 3; fi; if [ ! -d \"$d\" ]; then mkdir -p \"$d\" || exit 1; chmod 700 \"$d\" 2>/dev/null || true; fi; tmp=$(mktemp \"$d/" request-filename ".XXXXXX\") || exit 1; trap \"rm -f \\\"$tmp\\\"\" EXIT HUP INT TERM; cat > \"$tmp\" || exit 1; if ln \"$tmp\" \"$d/" request-filename "\" 2>/dev/null; then rm -f \"$tmp\"; trap - EXIT HUP INT TERM; else exit 2; fi'"))
 (local remote-delete-command
   (.. "sh -c 'd=\"" remote-dir "\"; f=\"$d/" request-filename "\"; if [ -f \"$f\" ] && cmp -s - \"$f\"; then rm -f \"$f\"; fi'"))
 (local ssh-wait-ms 8000)
+
+(fn contains-newline? [value]
+  (and (= (type value) :string)
+       (or (not= nil (value:find "\n" 1 true))
+           (not= nil (value:find "\r" 1 true)))))
 
 (lambda normalize [path]
   (or (vim.uv.fs_realpath path) (vim.fn.fnamemodify path ":p")))
@@ -161,15 +166,27 @@
       (let [original-rename ws-mod.rename]
         (tset ws-mod :rename
               (lambda [name new-name]
-                (var duplicate false)
-                (each [_ item (ipairs (call-at :workspaces :get))]
-                  (when (and (= item.name new-name) (not= item.name name))
-                    (set duplicate true)))
-                (if duplicate
-                    (vim.notify (.. "Workspaces: name already exists: " new-name)
-                                vim.log.levels.WARN)
-                    (original-rename name new-name))))
-        (tset ws-mod :_safe_rename_installed true))))
+                (if (or (contains-newline? name) (contains-newline? new-name))
+                    (vim.notify "Workspaces: name cannot contain newlines" vim.log.levels.WARN)
+                    (let [duplicate (do
+                                      (var found false)
+                                      (each [_ item (ipairs (call-at :workspaces :get))]
+                                        (when (and (= item.name new-name) (not= item.name name))
+                                          (set found true)))
+                                      found)]
+                      (if duplicate
+                          (vim.notify (.. "Workspaces: name already exists: " new-name)
+                                      vim.log.levels.WARN)
+                          (original-rename name new-name))))))
+        (tset ws-mod :_safe_rename_installed true)))
+    (when (not ws-mod._safe_add_installed)
+      (let [original-add ws-mod.add]
+        (tset ws-mod :add
+              (fn [path name]
+                (if (or (contains-newline? path) (contains-newline? name))
+                    (vim.notify "Workspaces: path and name cannot contain newlines" vim.log.levels.WARN)
+                    (original-add path name))))
+        (tset ws-mod :_safe_add_installed true))))
   (let [group (vim.api.nvim_create_augroup "workspace-remote-request" {:clear true})]
     (when (= vim.env.NVIM_APPNAME remote-appname)
       (vim.api.nvim_create_autocmd "UIEnter" {:group group :callback maybe-open-remote-request})
@@ -237,6 +254,16 @@
           nil)
         (= result.code 0)
         payload
+        (= result.code 2)
+        (do
+          (vim.notify (.. "Workspaces: another remote workspace request is already pending on " item.host)
+                      vim.log.levels.WARN)
+          nil)
+        (= result.code 3)
+        (do
+          (vim.notify (.. "Workspaces: refused unsafe remote data directory on " item.host)
+                      vim.log.levels.ERROR)
+          nil)
         (do
           (vim.notify (.. "Workspaces: failed to write remote workspace request to " item.host
                           ": " (result-detail result))

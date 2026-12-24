@@ -104,8 +104,9 @@ local function validate_options(opts)
     else
       local templates = {}
       for key, tpl in pairs(clean.templates) do
-        if type(key) ~= "string" or key == "" or type(tpl) ~= "table"
-          or type(tpl.template) ~= "string" or tpl.template == "" then
+        if type(key) ~= "string" or key == "" or type(tpl) ~= "table" then
+          warn(("配置 templates.%s 无效,已忽略"):format(tostring(key)))
+        elseif tpl.template ~= nil and (type(tpl.template) ~= "string" or tpl.template == "") then
           warn(("配置 templates.%s 无效,已忽略"):format(tostring(key)))
         elseif tpl.desc ~= nil and type(tpl.desc) ~= "string" then
           warn(("配置 templates.%s.desc 必须为字符串,已忽略"):format(tostring(key)))
@@ -153,6 +154,23 @@ local function deep_merge(t1, t2)
   return t1
 end
 
+local function validate_merged_templates(cfg)
+  if type(cfg.templates) ~= "table" then
+    warn("配置 templates 必须为映射表,已使用默认值")
+    cfg.templates = vim.deepcopy(M.defaults.templates)
+    return
+  end
+  for key, tpl in pairs(cfg.templates) do
+    if type(tpl) ~= "table" or type(tpl.template) ~= "string" or tpl.template == "" then
+      warn(("配置 templates.%s 缺少有效 template,已忽略"):format(tostring(key)))
+      cfg.templates[key] = nil
+    elseif tpl.desc ~= nil and type(tpl.desc) ~= "string" then
+      warn(("配置 templates.%s.desc 必须为字符串,已忽略"):format(tostring(key)))
+      cfg.templates[key] = nil
+    end
+  end
+end
+
 --- 初始化配置。
 --- @param opts table|nil 用户配置
 --- @return table  最终配置
@@ -160,6 +178,7 @@ function M.setup(opts)
   local cfg = vim.deepcopy(M.defaults)
   if opts ~= nil then
     deep_merge(cfg, validate_options(opts))
+    validate_merged_templates(cfg)
   end
   M._config = cfg
   return cfg

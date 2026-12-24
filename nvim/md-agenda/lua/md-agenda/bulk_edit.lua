@@ -421,6 +421,23 @@ function M.writeback(buf)
     end
   end
 
+  local files = {}
+  for file in pairs(ops) do table.insert(files, file) end
+  table.sort(files)
+  local seen_inodes = {}
+  for _, file in ipairs(files) do
+    local stat = vim.uv.fs_stat(file)
+    if stat and stat.dev and stat.ino then
+      local key = tostring(stat.dev) .. ":" .. tostring(stat.ino)
+      if seen_inodes[key] then
+        vim.notify(("md-agenda: 写回中止: %s 与 %s 是同一物理文件的硬链接别名,请一次只编辑其中一个路径"):format(
+          seen_inodes[key], file), vim.log.levels.ERROR)
+        return false
+      end
+      seen_inodes[key] = file
+    end
+  end
+
   -- 大量或全部任务删除前显式确认,取消则不写入任何文件
   local delete_count = 0
   for _, file_ops_entry in pairs(ops) do
@@ -437,9 +454,6 @@ function M.writeback(buf)
     end
   end
 
-  local files = {}
-  for file in pairs(ops) do table.insert(files, file) end
-  table.sort(files)
   local plans = {}
   for _, file in ipairs(files) do
     local plan, err = prepare_write_plan(file, ops[file])

@@ -13,7 +13,7 @@ local function find_next_ph(s, from)
   local rest = s:sub(p + 1)
   -- %^{name}: % 后跟 ^{name}
   if rest:match("^%^%b{}") then
-    local name = rest:match("^%^%{(%a+)%}")
+    local name = rest:match("^%^%{([%w_-]+)%}")
     if name then
       local matched = rest:match("^%^%b{}")
       return { pos = p, len = 1 + #matched, kind = "named", name = name }

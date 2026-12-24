@@ -97,8 +97,16 @@
                                       (if (= (vim.fs.basename target) ".git")
                                           (vim.fs.dirname target)
                                           target)))))))))
-            repo (when candidate (repo-at candidate))]
+            repo (when candidate (repo-at candidate))
+            fallback (when (not repo)
+                       (let [process (vim.system ["git" (.. "--git-dir=" git-dir) "rev-parse" "--show-toplevel"]
+                                                 {:text true})
+                             result (process:wait)]
+                         (when (= result.code 0)
+                           (let [path (vim.trim (or result.stdout ""))]
+                             (when (not= path "") (repo-at path))))))]
         (or repo
+            fallback
             (when candidate (vim.uv.fs_realpath candidate)))))))
 
 (lambda current-repo []

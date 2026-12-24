@@ -36,10 +36,11 @@ M.defaults = {
 
 M._config = nil
 
---- deep-merge 两个表(用户覆盖默认)
+--- deep-merge 两个表(用户覆盖默认);数组(list)选项整体替换,映射表逐 key 合并
 local function deep_merge(t1, t2)
   for k, v in pairs(t2) do
-    if type(v) == "table" and type(t1[k]) == "table" then
+    if type(v) == "table" and type(t1[k]) == "table"
+      and not vim.islist(v) and not vim.islist(t1[k]) then
       deep_merge(t1[k], v)
     else
       t1[k] = v

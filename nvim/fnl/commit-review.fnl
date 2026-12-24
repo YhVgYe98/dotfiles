@@ -1,5 +1,6 @@
 ;; Commit review: commit overview page and two-column Fugitive diff tabs.
 (local M {})
+(local hl-ns (vim.api.nvim_create_namespace :commit-review))
 
 (lambda notify [message]
   (vim.notify message vim.log.levels.ERROR))
@@ -148,36 +149,79 @@
 (lambda file-line [file]
   (.. "  " file.status "  " (display-path file) "  " (stat-text file)))
 
+(lambda status-group [status]
+  (let [kind (status:sub 1 1)]
+    (if (= kind "A") "DiffAdd"
+        (= kind "D") "DiffDelete"
+        (= kind "M") "DiffChange"
+        (or (= kind "R") (= kind "C")) "Identifier"
+        "Comment")))
+
+(lambda highlight-mark [lnum start-col end-col group]
+  {:lnum lnum :start_col start-col :end_col end-col :group group})
+
 ;; vim.b round-trips tables through Vimscript dictionaries; a numeric-key map such as
 ;; line_to_file would turn into a sparse list, so file line numbers are stored as string keys.
 (fn render-overview [state base-short target-short]
   (let [lines []
+        highlights []
         line-to-file {}
-        files state.files]
+        files state.files
+        add-line (fn [text group]
+                   (table.insert lines text)
+                   (when group
+                     (table.insert highlights
+                       (highlight-mark (length lines) 0 (length text) group))))]
     (if state.is_range
         (do
-          (table.insert lines (.. "range " (if state.base (or base-short state.base) "(empty)")
-                                  ".." (or target-short state.target)))
+          (add-line (.. "range " (if state.base (or base-short state.base) "(empty)")
+                        ".." (or target-short state.target))
+                    "Title")
           (table.insert lines ""))
         (let [commit state.commit]
-          (table.insert lines (.. "commit " commit.short))
+          (add-line (.. "commit " commit.short) "Title")
           (table.insert lines "")
-          (table.insert lines (.. "Author:  " commit.author))
-          (table.insert lines (.. "Date:    " commit.date))
-          (table.insert lines (.. "Subject: " commit.subject))
+          (add-line (.. "Author:  " commit.author) "Comment")
+          (add-line (.. "Date:    " commit.date) "Comment")
+          (add-line (.. "Subject: " commit.subject) "Title")
           (table.insert lines "")
           (each [_ text (ipairs (vim.split commit.message "\n" {:plain true}))]
             (table.insert lines text))
           (table.insert lines "")))
-    (table.insert lines (.. "Changed files (" (tostring (length files)) ")"))
+    (add-line (.. "Changed files (" (tostring (length files)) ")") "Title")
     (let [header-count (length lines)]
       (each [index file (ipairs files)]
         (let [lnum (+ header-count index)]
           (table.insert lines (file-line file))
           (tset line-to-file (tostring lnum) index)))
       (tset state :line_to_file line-to-file)
+      (each [lnum-str index (pairs line-to-file)]
+        (let [lnum (tonumber lnum-str)
+              file (. files index)
+              line (. lines lnum)
+              status file.status
+              stat (stat-text file)
+              stat-start (- (length line) (length stat))]
+          (table.insert highlights
+            (highlight-mark lnum 2 (+ 2 (length status)) (status-group status)))
+          (if file.binary
+              (table.insert highlights
+                (highlight-mark lnum stat-start (length line) "Comment"))
+              (let [plus (or (stat:match "^%S+") stat)
+                    plus-end (+ stat-start (length plus))
+                    minus-start (+ plus-end 1)]
+                (table.insert highlights
+                  (highlight-mark lnum stat-start plus-end "DiffAdd"))
+                (table.insert highlights
+                  (highlight-mark lnum minus-start (length line) "DiffDelete"))))))
       {:lines lines
+       :highlights highlights
        :first_file_line (if (> (length files) 0) (+ header-count 1) 1)})))
+
+(lambda apply-overview-highlights [buf highlights]
+  (each [_ mark (ipairs highlights)]
+    (vim.api.nvim_buf_set_extmark buf hl-ns (- mark.lnum 1) mark.start_col
+                                  {:end_col mark.end_col :hl_group mark.group})))
 
 (lambda tab-set []
   (let [seen {}]
@@ -222,7 +266,7 @@
     (when diff
       (each [_ buf (ipairs (or diff.buffers []))]
         (when (vim.api.nvim_buf_is_valid buf)
-          (each [_ lhs (ipairs ["q" "<BS>"])]
+          (each [_ lhs (ipairs ["q" "<BS>" "<leader>q"])]
             (let [exists (vim.api.nvim_buf_call buf
                            (fn [] (not (vim.tbl_isempty (vim.fn.maparg lhs :n false true)))))]
               (when exists
@@ -242,58 +286,86 @@
             (when (not= origin (vim.api.nvim_get_current_tabpage))
               (pcall vim.api.nvim_set_current_tabpage origin)))))))
 
+(fn place-side [win side]
+  (if (or (not side) side.empty)
+      (vim.api.nvim_win_set_buf win (scratch-buffer nil))
+      side.binary
+      (vim.api.nvim_win_set_buf win (scratch-buffer [(or side.text "")]))
+      side.worktree
+      (vim.api.nvim_win_set_buf win side.worktree)
+      side.index
+      (vim.cmd (.. "Gedit " (vim.fn.fnameescape (.. ":" side.path))))
+      side.rev
+      (vim.cmd (.. "Gedit " (vim.fn.fnameescape (.. side.rev ":" side.path))))
+      (error (.. "invalid diff side: " (vim.inspect side)))))
+
+(lambda open-pair [opts]
+  (let [repo opts.repo
+        origin-tab (or opts.origin_tab (vim.api.nvim_get_current_tabpage))
+        overview-tab opts.overview_tab
+        meta (or opts.meta {})
+        error-prefix (or opts.error_prefix "Failed to open diff: ")
+        tabs-before (tab-set)
+        bufs-before (buf-set)]
+    (let [(ok err) (pcall (lambda []
+      (vim.cmd.tabnew)
+      (vim.cmd (.. "lcd " (vim.fn.fnameescape repo)))
+      (let [left-win (vim.api.nvim_get_current_win)]
+        (place-side left-win opts.left)
+        (vim.cmd "rightbelow vsplit")
+        (let [right-win (vim.api.nvim_get_current_win)]
+          (place-side right-win opts.right)
+          (each [_ win (ipairs [left-win right-win])]
+            (vim.api.nvim_win_call win #(vim.cmd "diffthis")))
+          (let [left-buf (vim.api.nvim_win_get_buf left-win)
+                right-buf (vim.api.nvim_win_get_buf right-win)
+                state {:overview_tab overview-tab
+                       :origin_tab origin-tab
+                       :repo repo
+                       :buffers [left-buf right-buf]
+                       :wins [left-win right-win]}]
+            (each [key value (pairs meta)]
+              (tset state key value))
+            (tset vim.t :commit_review_diff state)
+            (each [_ buf (ipairs [left-buf right-buf])]
+              (each [_ lhs (ipairs ["q" "<BS>"])]
+                (vim.keymap.set :n lhs close-diff
+                                {:buffer buf :desc "Close Diff"}))
+              (vim.keymap.set :n "<leader>q" close-diff
+                              {:buffer buf :desc "Close Diff Tab"})))))))]
+      (if ok
+          vim.t.commit_review_diff
+          (let [fallback (or overview-tab origin-tab)]
+            (close-new-tabs tabs-before fallback)
+            (delete-new-buffers bufs-before)
+            (when (and fallback (vim.api.nvim_tabpage_is_valid fallback))
+              (pcall vim.api.nvim_set_current_tabpage fallback))
+            (notify (.. error-prefix (tostring err)))
+            nil)))))
+
 (lambda open-file [state index]
   (let [file (. state.files index)]
     (when file
-      (let [tabs-before (tab-set)
-            bufs-before (buf-set)]
-        (let [(ok err) (pcall (lambda []
-          (vim.cmd.tabnew)
-          (vim.cmd (.. "lcd " (vim.fn.fnameescape state.repo)))
-          (let [left-win (vim.api.nvim_get_current_win)]
-            (if (or (not state.base) (= file.status "A"))
-                (let [buf (scratch-buffer nil)]
-                  (vim.api.nvim_win_set_buf left-win buf))
-                (if file.binary
-                    (let [buf (scratch-buffer [(.. "Binary file (base): "
-                                                   (or file.old_path file.new_path))])]
-                      (vim.api.nvim_win_set_buf left-win buf))
-                    (vim.cmd (.. "Gedit "
-                                 (vim.fn.fnameescape (.. state.base ":" file.old_path))))))
-            (vim.cmd "rightbelow vsplit")
-            (let [right-win (vim.api.nvim_get_current_win)]
-              (if (= file.status "D")
-                  (let [buf (scratch-buffer nil)]
-                    (vim.api.nvim_win_set_buf right-win buf))
-                  (if file.binary
-                      (let [buf (scratch-buffer [(.. "Binary file (target): "
-                                                     (or file.new_path file.old_path))])]
-                        (vim.api.nvim_win_set_buf right-win buf))
-                      (vim.cmd (.. "Gedit "
-                                   (vim.fn.fnameescape (.. state.target ":" file.new_path))))))
-              (each [_ win (ipairs [left-win right-win])]
-                (vim.api.nvim_win_call win #(vim.cmd "diffthis")))
-              (let [left-buf (vim.api.nvim_win_get_buf left-win)
-                    right-buf (vim.api.nvim_win_get_buf right-win)]
-                (tset vim.t :commit_review_diff
-                      {:overview_tab state.tab
-                       :origin_tab state.origin_tab
-                       :repo state.repo
-                       :base state.base
-                       :target state.target
-                       :file_index index
-                       :buffers [left-buf right-buf]
-                       :wins [left-win right-win]})
-                (each [_ buf (ipairs [left-buf right-buf])]
-                  (each [_ lhs (ipairs ["q" "<BS>"])]
-                    (vim.keymap.set :n lhs close-diff
-                                    {:buffer buf :desc "Close Diff"}))))))))]
-          (when (not ok)
-            (close-new-tabs tabs-before state.tab)
-            (delete-new-buffers bufs-before)
-            (when (and state.tab (vim.api.nvim_tabpage_is_valid state.tab))
-              (pcall vim.api.nvim_set_current_tabpage state.tab))
-            (notify (.. "Failed to open commit review: " (tostring err)))))))))
+      (open-pair
+        {:repo state.repo
+         :origin_tab state.origin_tab
+         :overview_tab state.tab
+         :error_prefix "Failed to open commit review: "
+         :meta {:base state.base
+                :target state.target
+                :file_index index}
+         :left (if (or (not state.base) (= file.status "A"))
+                   {:empty true}
+                   file.binary
+                   {:binary true
+                    :text (.. "Binary file (base): " (or file.old_path file.new_path))}
+                   {:rev state.base :path file.old_path})
+         :right (if (= file.status "D")
+                    {:empty true}
+                    file.binary
+                    {:binary true
+                     :text (.. "Binary file (target): " (or file.new_path file.old_path))}
+                    {:rev state.target :path file.new_path})}))))
 
 (lambda open-current-file [state]
   (let [win (vim.api.nvim_get_current_win)
@@ -362,6 +434,7 @@
         (set (. vim.bo buf :swapfile) false)
         (set (. vim.bo buf :modifiable) true)
         (vim.api.nvim_buf_set_lines buf 0 -1 false rendered.lines)
+        (apply-overview-highlights buf rendered.highlights)
         (set (. vim.bo buf :modifiable) false)
         (set (. vim.bo buf :readonly) true)
         (tset vim.b :commit_review state)
@@ -372,6 +445,8 @@
                         {:buffer buf :desc "Open File Diff"})
         (vim.keymap.set :n "q" #(close-overview state)
                         {:buffer buf :desc "Close Commit Review"})
+        (vim.keymap.set :n "<leader>q" #(close-overview state)
+                        {:buffer buf :desc "Close Review Tab"})
         (vim.keymap.set :n "]f" #(move-file state 1)
                         {:buffer buf :desc "Next File"})
         (vim.keymap.set :n "[f" #(move-file state -1)
@@ -427,6 +502,23 @@
                             nil)
                           (open-overview repo base target is-range data))))))))))
 
+(lambda open-diff [opts]
+  (let [opts (or opts {})
+        repo (and opts.repo (tostring opts.repo))]
+    (if (or (not repo) (= repo ""))
+        (do
+          (notify "Failed to open diff: missing repository")
+          nil)
+        (open-pair
+          {:repo repo
+           :left opts.left
+           :right opts.right
+           :origin_tab opts.origin_tab
+           :overview_tab opts.overview_tab
+           :meta opts.meta
+           :error_prefix "Failed to open diff: "}))))
+
 (set M.open open)
+(set M.open_diff open-diff)
 
 M

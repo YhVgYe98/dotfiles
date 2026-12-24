@@ -718,6 +718,77 @@ check("set_state preserves every extra bracket in order", function()
   date.now_ts = original_ts
 end)
 
+check("config list options replace defaults while maps still merge", function()
+  local dir = new_case()
+  config.setup({ scan_dirs = {} })
+  expect(#config.get().scan_dirs == 0,
+    "empty scan_dirs did not replace defaults: " .. vim.inspect(config.get().scan_dirs))
+  config.setup({ scan_dirs = { dir }, default_states = { "x" } })
+  local cfg = config.get()
+  expect(vim.deep_equal(cfg.scan_dirs, { dir }), "scan_dirs did not replace defaults exactly")
+  expect(vim.deep_equal(cfg.default_states, { "x" }), "default_states did not replace defaults exactly")
+  config.setup({ calendar = { min_step = 10 } })
+  cfg = config.get()
+  expect(cfg.calendar.week_start == 1 and cfg.calendar.min_step == 10,
+    "calendar map options stopped merging: " .. vim.inspect(cfg.calendar))
+  config.setup({
+    scan_dirs = { dir },
+    capture_file = dir .. "/capture.md",
+    templates = { default = { desc = "Task", template = "# [ ][] Captured" } },
+  })
+end)
+
+check("bulk delete confirms large deletions and backs up sources first", function()
+  local dir = new_case()
+  local a = dir .. "/a.md"
+  local b = dir .. "/b.md"
+  local task_a = "# [ ][2026-01-01] Confirm backup alpha"
+  local task_b = "# [ ][2026-01-02] Confirm backup beta"
+  write(a, { task_a })
+  write(b, { task_b })
+  bulk.open(" ")
+  local buf = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+
+  local orig = bulk._confirm
+  local ok, err = xpcall(function()
+    local captured
+    bulk._confirm = function(msg) captured = msg; return false end
+    expect(bulk.writeback(buf) == false, "cancelled deletion returned true")
+    expect(read(a)[1] == task_a and read(b)[1] == task_b, "cancelled deletion wrote sources")
+    expect(vim.bo[buf].modified == true, "cancelled deletion cleared modified")
+    expect(captured and captured:find("删除 2 个任务块", 1, true),
+      "confirmation message lacked delete count: " .. tostring(captured))
+    local warned = false
+    for _, notice in ipairs(notifications) do
+      if notice.level == vim.log.levels.WARN and notice.message:find("已取消删除,未写入任何文件", 1, true) then
+        warned = true
+      end
+    end
+    expect(warned, "cancelled deletion did not warn: " .. vim.inspect(notifications))
+
+    bulk._confirm = function() return true end
+    expect(bulk.writeback(buf) == true, "confirmed deletion failed: " .. vim.inspect(notifications))
+    expect(vim.deep_equal(read(a), {}) and vim.deep_equal(read(b), {}),
+      "confirmed deletion did not remove both source tasks")
+
+    local backup_dir = vim.fn.stdpath("state") .. "/md-agenda-backups"
+    local function find_backup(src, original)
+      for _, path in ipairs(vim.fn.glob(backup_dir .. "/**/*", false, true)) do
+        if vim.fn.filereadable(path) == 1 and path:sub(-#src) == src
+          and vim.deep_equal(read(path), original) then
+          return path
+        end
+      end
+      return nil
+    end
+    expect(find_backup(a, { task_a }) ~= nil, "missing backup for " .. a)
+    expect(find_backup(b, { task_b }) ~= nil, "missing backup for " .. b)
+  end, debug.traceback)
+  bulk._confirm = orig
+  if not ok then error(err, 0) end
+end)
+
 pcall(vim.cmd, "silent! %bwipeout!")
 vim.system = real_system
 vim.fn.delete(tmp, "rf")

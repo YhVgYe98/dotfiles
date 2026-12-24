@@ -129,6 +129,8 @@ require("md-agenda").setup({
 })
 ```
 
+`scan_dirs`、`default_states` 等数组选项会整体替换默认值（传 `{}` 即不扫描任何目录）；`calendar`、`keymaps`、`templates` 等映射选项仍逐 key 合并。
+
 ## 命令
 
 | 命令 | 行为 |
@@ -174,6 +176,7 @@ body line
    - 源文件按二进制读取，只把 CRLF 转为 LF，独立 `\r` 保留；loaded `fileformat=dos` 由 `:write` 保持
    - move 目标不存在、已加载 buffer 已 modified 或其内容与磁盘不一致时，整次写回中止
    - 任一已知冲突都会中止整次写回，一个文件也不写入，并保留 bulk 的 modified 内容
+   - 删除 ≥2 块且（删除全部块或 ≥5 块）时会先要求确认，取消则不写入任何文件；写回前把已存在源文件备份到 `stdpath("state")/md-agenda-backups/`，备份失败则中止写回
 4. orphan 新 task 追加到 `capture_file`(不存在则自动创建)
 5. 所有预检通过后，按 start_lnum 降序应用 replace/delete，append 在文件尾（空行分隔）
    - 如果没有任何文件写入成功，保留 bulk 和 modified，修复失败原因后可在原 bulk 重试

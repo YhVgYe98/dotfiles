@@ -2,23 +2,18 @@
 
 (local PKG {})
 
-;; Diff review layout for vimdiff and Gitsigns' internal diff.
+;; Diff review layout for vimdiff and the unified Fugitive diff tabs.
 (set vim.opt.diffopt "internal,filler,closeoff,indent-heuristic,algorithm:histogram,inline:char,linematch:60,context:8")
 
 ;; ]] / [[ jump between changes in diff code windows: native ]c/[c for vimdiff and
-;; Fugitive panes, Gitsigns' hunk navigation for its unified view; elsewhere keep
-;; Vim's built-in section motions.
+;; Fugitive panes; elsewhere keep Vim's built-in section motions.
 (local change-motion
   (fn [next? fallback]
-    (let [direction (if next? "next" "prev")
-          native (if next? "]c" "[c")]
+    (let [native (if next? "]c" "[c")]
       (fn []
         (if vim.wo.diff
             native
-            (let [unified (. package.loaded :gitsigns.unified)]
-              (if (and unified unified.get_view (unified.get_view))
-                  (.. "<Cmd>Gitsigns nav_hunk " direction " wrap=false<CR>")
-                  fallback)))))))
+            fallback)))))
 (vim.keymap.set :n "]]" (change-motion true "]]") {:expr true :desc "Next change or section"})
 (vim.keymap.set :n "[[" (change-motion false "[[") {:expr true :desc "Previous change or section"})
 
@@ -34,6 +29,10 @@
   (let [result (git-run repo ["rev-parse" "--verify" (.. rev "^{commit}")])
         value (vim.trim (or result.stdout ""))]
     (when (and (= result.code 0) (not= value "")) value)))
+
+(lambda git-object-exists? [repo spec]
+  (let [result (git-run repo ["cat-file" "-e" spec])]
+    (= result.code 0)))
 
 (lambda repo-at [dir]
   (let [process (vim.system ["git" "-C" dir "rev-parse" "--show-toplevel"
@@ -157,18 +156,46 @@
         (when (not ok)
           (notify (.. "Failed to open blame: " err)))))))
 
-(lambda open-diff [command missing-message]
+(lambda call-open-diff [repo left right meta]
+  (let [(ok err) (pcall #(call-at :commit-review :open_diff
+                                   {:repo repo
+                                    :left left
+                                    :right right
+                                    :origin_tab (vim.api.nvim_get_current_tabpage)
+                                    :meta meta}))]
+    (when (not ok)
+      (notify (.. "Failed to open diff: " (tostring err))))))
+
+(lambda repo-relative-path [repo path]
+  (let [root (or (vim.uv.fs_realpath repo) repo)
+        abs (or (vim.uv.fs_realpath path) path)
+        prefix (.. root "/")]
+    (if (= (abs:sub 1 (length prefix)) prefix)
+        (abs:sub (+ 1 (length prefix)))
+        (vim.fs.relpath root abs))))
+
+(fn open-worktree-diff [base kind missing-message]
   (when (require-file-buffer missing-message)
-    (when (current-repo)
-      (let [(ok err) (pcall #(vim.cmd command))]
-        (when (not ok)
-          (notify (.. "Failed to open diff: " err)))))))
+    (let [repo (current-repo)]
+      (when repo
+        (let [src (vim.api.nvim_get_current_buf)
+              rel (repo-relative-path repo (vim.api.nvim_buf_get_name 0))
+              object-prefix (if base (.. base ":") ":")
+              left (if (and rel (git-object-exists? repo (.. object-prefix rel)))
+                       (if base
+                           {:rev base :path rel}
+                           {:index true :path rel})
+                       {:empty true})
+              meta {:base (or base ":0") :target "WORKTREE" :kind kind}]
+          (call-open-diff repo left {:worktree src} meta))))))
 
 (lambda open-diff-index []
-  (open-diff "Gdiffsplit" "Diff vs index needs a file buffer; open a file first"))
+  (open-worktree-diff nil "index"
+                      "Diff vs index needs a file buffer; open a file first"))
 
 (lambda open-diff-ancestor []
-  (open-diff "Gvdiffsplit !~1" "Diff vs HEAD~1 needs a file buffer; open a file first"))
+  (open-worktree-diff "HEAD~1" "ancestor"
+                      "Diff vs HEAD~1 needs a file buffer; open a file first"))
 
 (lambda open-file-graph []
   (if (= vim.bo.filetype "oil")
@@ -193,6 +220,47 @@
                                (picker:close)
                                (when item
                                  (vim.schedule #(open-repository item.repo))))}}))))
+
+(local blame-open-keys ["<CR>" "<2-LeftMouse>" "i" "o" "O" "p"])
+
+(lambda blame-repo [state]
+  (if (and state.cwd (not= state.cwd ""))
+      state.cwd
+      (let [git-dir vim.b.git_dir]
+        (when (and git-dir (not= git-dir ""))
+          (vim.fs.dirname git-dir)))))
+
+(lambda open-blame-diff []
+  (let [bufnr (vim.api.nvim_get_current_buf)
+        line (vim.api.nvim_get_current_line)
+        (ok state) (pcall #((. vim.fn "fugitive#Result") bufnr))
+        state (if (and ok (= (type state) :table)) state {})
+        repo (blame-repo state)
+        path (if (and state.blame_file (not= state.blame_file "")) state.blame_file)]
+    (if (or (not repo) (not path))
+        (notify "Unable to resolve blamed file")
+        (let [short (line:match "^%^?[?*]*([0-9a-fA-F]+)")]
+          (if (or (not short) (= short "") (short:match "^0+$"))
+              (vim.notify "No commit on this line" vim.log.levels.WARN)
+              (let [commit (resolve-full-rev repo short)]
+                (if (not commit)
+                    (notify "Unable to resolve the blamed commit")
+                    (let [parent (resolve-full-rev repo (.. commit "^1"))
+                          left (if (and parent (git-object-exists? repo (.. parent ":" path)))
+                                   {:rev parent :path path}
+                                   {:empty true})]
+                      (call-open-diff repo left {:rev commit :path path}
+                                      {:base (or parent "")
+                                       :target commit
+                                       :kind "blame"})))))))))
+
+(lambda setup-fugitive []
+  (vim.api.nvim_create_autocmd "FileType"
+    {:pattern "fugitiveblame"
+     :callback (fn []
+                 (each [_ lhs (ipairs blame-open-keys)]
+                   (vim.keymap.set :n lhs open-blame-diff
+                                   {:buffer true :desc "Open Blamed Commit Diff"})))}))
 
 ;;;;;;;;;;;;;; review ;;;;;;;;;;;;;;
 
@@ -266,6 +334,7 @@
     ["tpope/vim-fugitive"]
     :lazy true
     :event ["BufReadPost" "BufNewFile"]
+    :init setup-fugitive
     :cmd ["Git" "G" "Gedit" "Gsplit" "Gvsplit" "Gtabedit"
           "Gdiffsplit" "Gvdiffsplit" "Ghdiffsplit" "Gclog" "Glog"
           "Gcd" "Glcd" "Gwrite" "Gread" "Gremove" "Gmove"
@@ -275,20 +344,29 @@
            (mt ["<leader>gd" open-diff-index] :desc "Diff vs Index")
            (mt ["<leader>gD" open-diff-ancestor] :desc "Diff vs HEAD~1")]))
 
-;; Flog renders commit bodies as multiline rows; add <CR>/R review keys and keep native =, dd, a and gq.
+;; Flog graph lists only the commit subject line; review the full message in the commit overview.
+;; Add <CR>/R review keys, keep non-duplicate native navigation, and disable native commit/diff
+;; side-window entry points in favor of the unified review.
+(local duplicate-flog-keys
+  ["dd" "dv" "DD" "DV" "d!" "D!" "gs" "gu" "gU"
+   "<C-N>" "<C-P>" "<Tab>" "d?"])
+
 (lambda setup-flog []
   (set vim.g.flog_write_commit_graph 0)
   ;; Upstream dynamic branch highlighting crashes when expanding a multiline commit on nvim 0.13.
   (set vim.g.flog_enable_dynamic_branch_hl 0)
-  (set vim.g.flog_default_opts {:format "%ad [%h] {%an}%d %s%+b"
-                                :default_collapsed true})
+  (set vim.g.flog_default_opts {:format "%ad [%h] {%an}%d %s"})
   (vim.api.nvim_create_autocmd "FileType"
     {:pattern "floggraph"
      :callback #(do
                   (vim.keymap.set :n "<CR>" open-commit
                                   {:buffer true :desc "Review Commit"})
                   (vim.keymap.set :n "R" open-range
-                                  {:buffer true :desc "Review Range to HEAD"}))}))
+                                  {:buffer true :desc "Review Range to HEAD"})
+                  (each [_ lhs (ipairs duplicate-flog-keys)]
+                    (vim.keymap.set :n lhs "<Nop>"
+                                    {:buffer true
+                                     :desc "Disabled (use unified Git review)"})))}))
 
 (table.insert PKG (mt
     ["rbong/vim-flog"]
@@ -310,7 +388,7 @@
            :numhl false
            :linehl false
            :culhl false
-           :current_line_blame true
+           :current_line_blame false
            :word_diff false}))
 
 PKG

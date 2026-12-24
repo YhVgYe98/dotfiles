@@ -3,6 +3,9 @@
 -- 复用 agenda.collect / parse.is_task_line / capture.resolve_target_file。
 local M = {}
 
+-- 删除确认钩子(测试可替换)
+M._confirm = function(message) return vim.fn.confirm(message, "&Yes\n&No", 2) == 1 end
+
 local agenda = require("md-agenda.agenda")
 local parse = require("md-agenda.parse")
 local capture = require("md-agenda.capture")
@@ -404,6 +407,22 @@ function M.writeback(buf)
     end
   end
 
+  -- 大量或全部任务删除前显式确认,取消则不写入任何文件
+  local delete_count = 0
+  for _, file_ops_entry in pairs(ops) do
+    delete_count = delete_count + #file_ops_entry.deletes
+  end
+  local total = 0
+  for _ in pairs(state.meta) do
+    total = total + 1
+  end
+  if delete_count >= 2 and (delete_count >= total or delete_count >= 5) then
+    if not M._confirm(("md-agenda: 本次写回将删除 %d 个任务块,确认继续?"):format(delete_count)) then
+      vim.notify("md-agenda: 已取消删除,未写入任何文件", vim.log.levels.WARN)
+      return false
+    end
+  end
+
   local files = {}
   for file in pairs(ops) do table.insert(files, file) end
   table.sort(files)
@@ -415,6 +434,29 @@ function M.writeback(buf)
       return false
     end
     table.insert(plans, plan)
+  end
+
+  -- 写回前备份已存在的源文件,失败则中止且不写入任何文件
+  local backup_root = vim.fn.stdpath("state") .. "/md-agenda-backups/"
+    .. os.date("%Y%m%d-%H%M%S") .. "-" .. tostring(vim.uv.hrtime())
+  for _, plan in ipairs(plans) do
+    if vim.fn.filereadable(plan.file) == 1 then
+      local dst = backup_root .. plan.file
+      local parent = vim.fn.fnamemodify(dst, ":h")
+      local backup_ok = true
+      if vim.fn.isdirectory(parent) == 0 then
+        local ok, result = pcall(vim.fn.mkdir, parent, "p")
+        backup_ok = ok and result == 1
+      end
+      if backup_ok then
+        local ok, result = pcall(vim.uv.fs_copyfile, plan.file, dst)
+        backup_ok = ok and result
+      end
+      if not backup_ok then
+        vim.notify("md-agenda: 备份失败,写回中止: " .. plan.file, vim.log.levels.ERROR)
+        return false
+      end
+    end
   end
 
   local written = {}

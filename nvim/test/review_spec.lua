@@ -19,6 +19,7 @@ vim.notify = function(message, level, ...)
     end
     return nil
   elseif text:find('Failed to open commit review:', 1, true)
+    or text:find('Failed to open diff:', 1, true)
     or text:find('Graph has no commits', 1, true)
     or text:find('Unable to resolve', 1, true)
     or text:find('Selected commit is not an ancestor of HEAD', 1, true)
@@ -147,14 +148,6 @@ local function line_blame(lnum, buf)
   end
   return nil
 end
-local function wait_blame(lnum, buf)
-  local text
-  local ok = vim.wait(5000, function()
-    text = line_blame(lnum, buf)
-    return text ~= nil
-  end, 30)
-  return ok, text
-end
 local function close_diff_windows()
   vim.cmd('diffoff!')
   for _, w in ipairs(vim.api.nvim_list_wins()) do
@@ -165,24 +158,18 @@ local function close_diff_windows()
   end
 end
 
-check('gitsigns shows signs and current line blame without operation keys or word diff', function()
+check('gitsigns shows signs without inline blame, operation keys or word diff', function()
   local cfg = require('gitsigns.config').config
   expect(cfg.signcolumn == true, 'gitsigns signcolumn is disabled')
-  expect(cfg.current_line_blame == true, 'gitsigns current_line_blame must be enabled')
-  expect(cfg.current_line_blame_opts.virt_text == true and cfg.current_line_blame_opts.virt_text_pos == 'eol',
-    'gitsigns current line blame must render virtual text at end of line')
-  expect(type(cfg.current_line_blame_formatter) == 'string'
-    and cfg.current_line_blame_formatter:find('<summary>', 1, true),
-    'gitsigns current line blame must keep the built-in formatter')
+  expect(cfg.current_line_blame == false, 'gitsigns current_line_blame must be disabled')
   expect(cfg.word_diff == false, 'gitsigns word_diff must stay off')
   expect(vim.fn.exists(':GitGutterEnable') == 0 and vim.g.gitgutter_map_keys == nil,
     'old vim-gitgutter configuration is still present')
   expect(wait_sign('GitSignsChange', 2), 'no GitSignsChange sign on line 2')
-  -- 第 1 行已提交; 光标停在该行后应出现 current_line_blame 虚拟文本 (gitsigns 默认 delay 1s)。
+  -- 行内 blame 已关闭: 光标停在第 1 行超过 gitsigns 默认 delay 也不应出现虚拟文本。
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
-  local shown, blame = wait_blame(1)
-  expect(shown, 'no current line blame virtual text on cursor line 1')
-  expect(blame:match('^ .+, .+ %- init $'), 'unexpected current line blame text: ' .. blame)
+  vim.wait(1200)
+  expect(line_blame(1) == nil, 'gitsigns inline blame must stay disabled: ' .. tostring(line_blame(1)))
   for _, lhs in ipairs({ ']h', '[h', ' hp', ' hP', ' hb', ' hd', ' hD', ' hB', ' hs', ' hr', ' hu', ' hS', ' hU', ' hR', ' gS' }) do
     expect(vim.fn.maparg(lhs, 'n') == '', lhs .. ' must stay unmapped')
   end
@@ -276,8 +263,14 @@ check('gl opens a Flog graph tab with native and review keys', function()
   expect(text:find('second', 1, true) and text:find('init', 1, true), 'graph misses fixture commits: ' .. text)
   expect(not text:find('hidden lines', 1, true), 'commits without bodies must not show hidden lines: ' .. text)
   expect(graph_workdir() == vim.uv.fs_realpath(root), 'graph workdir mismatch: ' .. tostring(graph_workdir()))
-  for _, lhs in ipairs({ 'g?', 'gq', 'dd', '<CR>', '<C-N>', '<C-P>', '=', 'R', 'a' }) do
+  for _, lhs in ipairs({ 'g?', 'gq', '<CR>', '=', 'R', 'a', 'u' }) do
     expect(vim.fn.maparg(lhs, 'n') ~= '', 'floggraph native key missing: ' .. lhs)
+  end
+  for _, lhs in ipairs({ 'dd', 'dv', 'DD', 'DV', 'd!', 'D!', 'gs', 'gu', 'gU',
+                         '<C-N>', '<C-P>', '<Tab>', 'd?' }) do
+    local map = vim.fn.maparg(lhs, 'n', false, true)
+    expect(map.buffer == 1 and map.rhs == '<Nop>' and map.desc == 'Disabled (use unified Git review)',
+      'floggraph duplicate key ' .. lhs .. ' must be a disabled buffer-local <Nop>: ' .. vim.inspect(map))
   end
   for lhs, plug in pairs({ [']]'] = '<Plug>(FlogSkipAhead)', ['[['] = '<Plug>(FlogSkipBack)' }) do
     local map = vim.fn.maparg(lhs, 'n', false, true)
@@ -289,7 +282,7 @@ check('gl opens a Flog graph tab with native and review keys', function()
   expect(vim.api.nvim_get_current_tabpage() == origin, 'close did not restore the origin tab')
 end)
 
-check('Flog defaults to compact bodies and = expands the full commit message', function()
+check('Flog graph omits commit bodies and hidden-line placeholders', function()
   git('commit', '--allow-empty', '-qm', 'multi subject\n\nbody line one\nbody line two')
   use_source()
   local origin = vim.api.nvim_get_current_tabpage()
@@ -302,16 +295,24 @@ check('Flog defaults to compact bodies and = expands the full commit message', f
     if line:find('multi subject', 1, true) then subject_line = i break end
   end
   expect(subject_line, 'graph misses the multi-line subject: ' .. graph_text())
-  expect(not graph_text():find('body line one', 1, true) and not graph_text():find('body line two', 1, true),
-    'default graph is not compact: ' .. graph_text())
+  local function body_visible()
+    local text = graph_text()
+    return text:find('hidden lines', 1, true) ~= nil
+      or text:find('body line one', 1, true) ~= nil
+      or text:find('body line two', 1, true) ~= nil
+  end
+  expect(not body_visible(),
+    'graph must omit commit bodies and hidden-line placeholders: ' .. graph_text())
+  local tick = vim.b.changedtick
   vim.api.nvim_win_set_cursor(0, { subject_line, 0 })
   press('=')
-  expect(vim.wait(5000, function()
-    local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n')
-    return text:find('body line one', 1, true) ~= nil and text:find('body line two', 1, true) ~= nil
-  end, 20), '= did not expand the full commit body: ' .. graph_text())
-  expect(vim.bo.filetype == 'floggraph' and vim.api.nvim_get_current_buf() == buf,
-    '= did not expand the body in place')
+  expect(vim.wait(5000, function() return vim.b.changedtick ~= tick end, 20),
+    '= did not redraw the graph')
+  expect(not body_visible(),
+    '= must not reveal commit bodies or hidden-line placeholders: ' .. graph_text())
+  expect(vim.bo.filetype == 'floggraph' and vim.api.nvim_get_current_buf() == buf
+    and vim.api.nvim_win_get_cursor(0)[1] == subject_line,
+    '= must keep the single-line graph buffer intact')
   map_callback(' gq')
   expect(vim.api.nvim_get_current_tabpage() == origin, 'close did not restore the origin tab')
 end)
@@ -497,65 +498,6 @@ check('gs in a file buffer opens its repository status when cwd is outside Git',
   expect(text:find('x.lua', 1, true), 'file status does not list the repository file: ' .. text)
   expect(text:find('Unstaged', 1, true), 'file status does not show unstaged changes: ' .. text)
   expect(vim.api.nvim_buf_get_name(0) == root .. '/x.lua', 'closing file status did not return to the file')
-end)
-
-check('gD in a file buffer diffs the worktree against HEAD~1', function()
-  use_source()
-  local notices = capture_notices(function() map_callback(' gD') end)
-  local diff_wins, fugitive_wins, ancestor_text = 0, 0, nil
-  local diff_positions = {}
-  for _, w in ipairs(vim.api.nvim_list_wins()) do
-    if vim.wo[w].diff then
-      diff_wins = diff_wins + 1
-      diff_positions[diff_wins] = vim.api.nvim_win_get_position(w)
-    end
-    local buf = vim.api.nvim_win_get_buf(w)
-    if vim.api.nvim_buf_get_name(buf):find('^fugitive://') then
-      fugitive_wins = fugitive_wins + 1
-      ancestor_text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n')
-    end
-  end
-  expect(#notices == 0, 'gD emitted unexpected notices: ' .. vim.inspect(notices))
-  expect(diff_wins == 2, 'expected two diff windows, got ' .. diff_wins)
-  local first, second = diff_positions[1], diff_positions[2]
-  expect(first[1] == second[1] and first[2] ~= second[2],
-    ('gD diff windows are not side by side: (%d,%d) and (%d,%d)'):format(first[1], first[2], second[1], second[2]))
-  expect(fugitive_wins == 1, 'expected one fugitive ancestor window, got ' .. fugitive_wins)
-  expect(ancestor_text == vim.trim(run({ 'git', '-C', root, 'show', 'HEAD~1:x.lua' })),
-    'gD did not diff against HEAD~1: ' .. tostring(ancestor_text))
-  close_diff_windows()
-  expect(#vim.api.nvim_list_wins() == 1, 'diff windows were not closed')
-  expect(vim.bo.filetype == 'lua' and vim.api.nvim_buf_get_name(0) == root .. '/x.lua',
-    'gD close did not return to the file')
-end)
-
-check('gb and gd keymaps open blame and index diff for a file buffer', function()
-  use_source()
-  local notices = capture_notices(function() map_callback(' gb') end)
-  expect(#notices == 0, 'gb emitted unexpected notices: ' .. vim.inspect(notices))
-  expect(vim.bo.filetype == 'fugitiveblame', 'gb blame filetype is ' .. vim.bo.filetype)
-  expect(#vim.api.nvim_list_wins() == 2, 'gb did not open a blame split')
-  expect(graph_text():find('(t', 1, true) ~= nil, 'gb blame split does not show the fixture author')
-  local blame_lines = vim.split(graph_text(), '\n', { trimempty = true })
-  expect(#blame_lines == 3, 'gb blame split should annotate all three fixture lines, got ' .. #blame_lines)
-  for i, line in ipairs(blame_lines) do
-    expect(line:match('%d+ seconds? ago') or line:match('%d+ minutes? ago') or line:match('%d+ hours? ago')
-      or line:match('%d+ days? ago') or line:match('%d+ weeks? ago') or line:match('%d+ months? ago')
-      or line:match('%d+ years? ago'), 'gb blame line ' .. i .. ' is not a relative time: ' .. line)
-    expect(not line:match('%d%d%d%d%-%d%d%-%d%d'), 'gb blame line ' .. i .. ' leaks an ISO date: ' .. line)
-  end
-  vim.cmd('close')
-  expect(vim.api.nvim_buf_get_name(0) == root .. '/x.lua', 'closing blame did not return to the file')
-  notices = capture_notices(function() map_callback(' gd') end)
-  expect(#notices == 0, 'gd emitted unexpected notices: ' .. vim.inspect(notices))
-  local diff_wins, fugitive_wins = 0, 0
-  for _, w in ipairs(vim.api.nvim_list_wins()) do
-    if vim.wo[w].diff then diff_wins = diff_wins + 1 end
-    if vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)):find('^fugitive://') then fugitive_wins = fugitive_wins + 1 end
-  end
-  expect(diff_wins == 2 and fugitive_wins == 1, 'gd diff windows mismatch: ' .. diff_wins .. '/' .. fugitive_wins)
-  close_diff_windows()
-  expect(#vim.api.nvim_list_wins() == 1, 'gd diff windows were not closed')
 end)
 
 check('Oil file-level Git actions notify clearly without opening views', function()
@@ -940,6 +882,33 @@ local function read_only(buf)
   return not vim.bo[buf].modifiable and not pcall(vim.api.nvim_buf_set_lines, buf, 0, 1, false, { 'changed' })
 end
 
+local function overview_marks(buf)
+  local ns = vim.api.nvim_get_namespaces()['commit-review']
+  expect(ns, 'commit-review highlight namespace is missing')
+  local raw = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+  local marks = {}
+  for _, mark in ipairs(raw) do
+    local detail = mark[4] or {}
+    marks[#marks + 1] = {
+      lnum = mark[2] + 1,
+      start_col = mark[3],
+      end_col = detail.end_col,
+      group = detail.hl_group,
+    }
+  end
+  return marks
+end
+local function has_mark(marks, lnum, group, start_col, end_col)
+  for _, m in ipairs(marks) do
+    if m.lnum == lnum and m.group == group
+      and (start_col == nil or m.start_col == start_col)
+      and (end_col == nil or m.end_col == end_col) then
+      return true
+    end
+  end
+  return false
+end
+
 local function diff_hl_at(win, lnum, col)
   return vim.api.nvim_win_call(win, function()
     local id = vim.fn.diff_hlID(lnum, col)
@@ -996,6 +965,318 @@ local function guard(fn)
   end
 end
 
+check('gD in a file buffer diffs HEAD~1 against the worktree in a unified diff tab', guard(function()
+  use_source()
+  local origin, source = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_buf()
+  local tabs = #vim.api.nvim_list_tabpages()
+  local notices = capture_notices(function() map_callback(' gD') end)
+  expect(#notices == 0, 'gD emitted unexpected notices: ' .. vim.inspect(notices))
+  local d = wait_diff(tabs, 'gD')
+  expect(vim.api.nvim_get_current_tabpage() ~= origin and #vim.api.nvim_list_tabpages() == tabs + 1,
+    'gD did not open exactly one new tab')
+  local left_win, right_win = diff_wins()
+  side_by_side(left_win, right_win, 'gD diff')
+  for _, win in ipairs({ left_win, right_win }) do
+    expect(vim.api.nvim_get_option_value('diff', { win = win }), 'gD window is not in diff mode')
+  end
+  local left_buf, right_buf = vim.api.nvim_win_get_buf(left_win), vim.api.nvim_win_get_buf(right_win)
+  expect(d.wins[1] == left_win and d.wins[2] == right_win
+    and d.buffers[1] == left_buf and d.buffers[2] == right_buf, 'gD diff state order mismatch: ' .. vim.inspect(d))
+  expect(d.origin_tab == origin and d.overview_tab == nil and d.kind == 'ancestor'
+    and d.base == 'HEAD~1' and d.target == 'WORKTREE' and d.repo == repo_toplevel(root),
+    'gD diff state mismatch: ' .. vim.inspect(d))
+  expect(vim.api.nvim_buf_get_name(left_buf):find('^fugitive://', 1) ~= nil,
+    'gD left pane is not a fugitive blob: ' .. vim.api.nvim_buf_get_name(left_buf))
+  expect_buf_text(left_buf, show_text(root, 'HEAD~1:x.lua'), 'gD left side')
+  expect(right_buf == source and vim.api.nvim_win_get_buf(right_win) == source,
+    'gD right pane is not the original editable worktree buffer')
+  expect(vim.bo[source].modifiable == true and vim.bo[source].readonly == false,
+    'gD worktree buffer is not editable')
+  expect_buf_text(right_buf, 'a\nB\nc', 'gD right side')
+  vim.api.nvim_set_current_win(right_win)
+  local close_notices = capture_notices(function() press('q') end)
+  expect(#close_notices == 0, 'closing the gD diff emitted notices: ' .. vim.inspect(close_notices))
+  wait_current_tab(origin, 'gD close')
+  expect(vim.api.nvim_get_current_buf() == source and vim.bo.filetype == 'lua'
+    and vim.api.nvim_buf_get_name(0) == root .. '/x.lua', 'gD close did not return to the source buffer')
+  expect(not vim.api.nvim_get_option_value('diff', { win = vim.api.nvim_get_current_win() }),
+    'gD close left diff mode in the source window')
+  local leaked = vim.api.nvim_buf_call(source, function() return vim.fn.maparg('q', 'n', false, true) end)
+  expect(leaked.buffer ~= 1, 'gD left a buffer-local q mapping on the source buffer')
+end))
+
+check('gb opens a relative-date fugitive blame with unified diff keys', guard(function()
+  use_source()
+  local notices = capture_notices(function() map_callback(' gb') end)
+  expect(#notices == 0, 'gb emitted unexpected notices: ' .. vim.inspect(notices))
+  expect(vim.bo.filetype == 'fugitiveblame', 'gb blame filetype is ' .. vim.bo.filetype)
+  expect(#vim.api.nvim_list_wins() == 2, 'gb did not open a blame split')
+  expect(graph_text():find('(t', 1, true) ~= nil, 'gb blame split does not show the fixture author')
+  local blame_lines = vim.split(graph_text(), '\n', { trimempty = true })
+  expect(#blame_lines == 3, 'gb blame split should annotate all three fixture lines, got ' .. #blame_lines)
+  for i, line in ipairs(blame_lines) do
+    expect(line:match('%d+ seconds? ago') or line:match('%d+ minutes? ago') or line:match('%d+ hours? ago')
+      or line:match('%d+ days? ago') or line:match('%d+ weeks? ago') or line:match('%d+ months? ago')
+      or line:match('%d+ years? ago'), 'gb blame line ' .. i .. ' is not a relative time: ' .. line)
+    expect(not line:match('%d%d%d%d%-%d%d%-%d%d'), 'gb blame line ' .. i .. ' leaks an ISO date: ' .. line)
+  end
+  local cr_callback = vim.fn.maparg('<CR>', 'n', false, true).callback
+  expect(type(cr_callback) == 'function', 'blame <CR> mapping has no callback')
+  for _, lhs in ipairs({ '<CR>', '<2-LeftMouse>', 'i', 'o', 'O', 'p' }) do
+    local map = vim.fn.maparg(lhs, 'n', false, true)
+    expect(map.buffer == 1 and map.desc == 'Open Blamed Commit Diff' and map.callback == cr_callback,
+      'blame ' .. lhs .. ' mapping mismatch: ' .. vim.inspect(map))
+  end
+  for _, lhs in ipairs({ '-', 's', 'u', 'P', '~', 'gq', 'g?', 'A', 'C', 'D', '(', ')' }) do
+    expect(vim.fn.maparg(lhs, 'n') ~= '', 'blame native navigation key missing: ' .. lhs)
+  end
+  vim.cmd('close')
+  expect(vim.api.nvim_buf_get_name(0) == root .. '/x.lua', 'closing blame did not return to the file')
+end))
+
+check('blame <CR> opens a unified parent..commit diff and warns on uncommitted lines', guard(function()
+  use_source()
+  map_callback(' gb')
+  expect(vim.bo.filetype == 'fugitiveblame', 'blame split did not open')
+  local blame_tab, blame_buf = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_buf()
+  local blame_lines = vim.split(graph_text(), '\n', { trimempty = true })
+  local root_line, root_commit, uncommitted_line
+  for i, line in ipairs(blame_lines) do
+    local hash = line:match('^%^?[?*]*([0-9a-fA-F]+)')
+    expect(hash, 'blame line ' .. i .. ' has no hash: ' .. line)
+    if hash:match('^0+$') then
+      uncommitted_line = i
+    elseif not root_line then
+      root_line = i
+      root_commit = run({ 'git', '-C', root, 'rev-parse', hash })
+    end
+  end
+  expect(root_line == 1 and root_commit, 'blame fixture should blame line 1 to the root commit: ' .. graph_text())
+  expect(run({ 'git', '-C', root, 'rev-list', '--parents', '-n', '1', root_commit }):find(' ', 1, true) == nil,
+    'first blamed commit should be the root commit')
+  expect(uncommitted_line == 2, 'blame fixture should mark line 2 as uncommitted: ' .. graph_text())
+  -- 未提交行: 只 WARN, 不打开 diff tab。
+  vim.api.nvim_win_set_cursor(0, { uncommitted_line, 0 })
+  local tabs = #vim.api.nvim_list_tabpages()
+  local warn_notices = capture_notices(function() press('<CR>') end)
+  expect(#warn_notices == 1 and warn_notices[1].level == vim.log.levels.WARN
+    and warn_notices[1].message == 'No commit on this line',
+    'uncommitted blame line emitted the wrong notice: ' .. vim.inspect(warn_notices))
+  expect(#vim.api.nvim_list_tabpages() == tabs and vim.api.nvim_get_current_tabpage() == blame_tab
+    and vim.api.nvim_get_current_buf() == blame_buf and vim.bo.filetype == 'fugitiveblame',
+    'uncommitted blame line opened a diff tab or left the blame buffer')
+  local function check_diff(label, diff_state, left_win, right_win)
+    local left_buf, right_buf = vim.api.nvim_win_get_buf(left_win), vim.api.nvim_win_get_buf(right_win)
+    expect(diff_state.wins[1] == left_win and diff_state.wins[2] == right_win
+      and diff_state.buffers[1] == left_buf and diff_state.buffers[2] == right_buf,
+      label .. ': diff state order mismatch: ' .. vim.inspect(diff_state))
+    expect(diff_state.origin_tab == blame_tab and diff_state.overview_tab == nil and diff_state.kind == 'blame'
+      and diff_state.base == '' and diff_state.target == root_commit and diff_state.repo == repo_toplevel(root),
+      label .. ': diff state mismatch: ' .. vim.inspect(diff_state))
+    expect(vim.api.nvim_buf_get_name(left_buf):find('^fugitive://', 1) == nil
+      and buf_text(left_buf) == '' and #vim.api.nvim_buf_get_lines(left_buf, 0, -1, false) == 1,
+      label .. ': root commit base must be one empty scratch line')
+    expect(vim.api.nvim_buf_get_name(right_buf):find('^fugitive://', 1) ~= nil,
+      label .. ': right pane is not a fugitive blob: ' .. vim.api.nvim_buf_get_name(right_buf))
+    expect_buf_text(right_buf, show_text(root, root_commit .. ':x.lua'), label .. ' right side')
+  end
+  -- 已提交行 (根提交) <CR>: 新 tab 双列 diff, base 为空; q 关闭后回到 blame。
+  vim.api.nvim_win_set_cursor(0, { root_line, 0 })
+  local tabs_before = #vim.api.nvim_list_tabpages()
+  local cr_notices = capture_notices(function() press('<CR>') end)
+  expect(#cr_notices == 0, '<CR> on a blamed commit emitted notices: ' .. vim.inspect(cr_notices))
+  local d = wait_diff(tabs_before, 'blame <CR> diff')
+  local left_win, right_win = diff_wins()
+  side_by_side(left_win, right_win, 'blame <CR> diff')
+  for _, win in ipairs({ left_win, right_win }) do
+    expect(vim.api.nvim_get_option_value('diff', { win = win }), 'blame <CR> window is not in diff mode')
+  end
+  check_diff('blame <CR> diff', d, left_win, right_win)
+  vim.api.nvim_set_current_win(right_win)
+  local close_notices = capture_notices(function() press('q') end)
+  expect(#close_notices == 0, 'closing the blame diff emitted notices: ' .. vim.inspect(close_notices))
+  wait_current_tab(blame_tab, 'blame <CR> close')
+  expect(vim.api.nvim_get_current_buf() == blame_buf and vim.bo.filetype == 'fugitiveblame',
+    'closing the blame diff did not return to the blame buffer')
+  expect(#vim.api.nvim_list_wins() == 2, 'closing the blame diff did not leave the blame split intact')
+  -- o 同样进入统一双列 diff, 不离开 blame; <leader>q 关闭。
+  vim.api.nvim_win_set_cursor(0, { root_line, 0 })
+  tabs_before = #vim.api.nvim_list_tabpages()
+  local o_notices = capture_notices(function() press('o') end)
+  expect(#o_notices == 0, 'o on a blamed commit emitted notices: ' .. vim.inspect(o_notices))
+  d = wait_diff(tabs_before, 'blame o diff')
+  left_win, right_win = diff_wins()
+  side_by_side(left_win, right_win, 'blame o diff')
+  check_diff('blame o diff', d, left_win, right_win)
+  expect(vim.api.nvim_tabpage_is_valid(blame_tab) and vim.api.nvim_buf_is_valid(blame_buf),
+    'o on a blamed commit closed the blame view')
+  vim.api.nvim_set_current_win(right_win)
+  close_notices = capture_notices(function() press(' q') end)
+  expect(#close_notices == 0, 'closing the blame o diff emitted notices: ' .. vim.inspect(close_notices))
+  wait_current_tab(blame_tab, 'blame o close')
+  expect(vim.api.nvim_get_current_buf() == blame_buf and vim.bo.filetype == 'fugitiveblame',
+    'closing the blame o diff did not return to the blame buffer')
+  vim.cmd('close')
+  expect(vim.api.nvim_buf_get_name(0) == root .. '/x.lua', 'closing blame did not return to the file')
+end))
+
+check('blame <CR> diffs a non-root blamed commit against its parent', guard(function()
+  local repo = vim.fn.tempname()
+  vim.fn.mkdir(repo, 'p')
+  run({ 'git', '-C', repo, 'init', '-q', '-b', 'master' })
+  vim.fn.writefile({ 'first line' }, repo .. '/f.txt')
+  run({ 'git', '-C', repo, 'add', '.' })
+  run({ 'git', '-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'first' })
+  local first = run({ 'git', '-C', repo, 'rev-parse', 'HEAD' })
+  vim.fn.writefile({ 'first line', 'second line' }, repo .. '/f.txt')
+  run({ 'git', '-C', repo, 'add', '.' })
+  run({ 'git', '-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'second' })
+  local second = run({ 'git', '-C', repo, 'rev-parse', 'HEAD' })
+  repo = vim.uv.fs_realpath(repo)
+  table.insert(oil_fixtures, repo)
+  use_source()
+  vim.cmd('edit! ' .. vim.fn.fnameescape(repo .. '/f.txt'))
+  map_callback(' gb')
+  expect(vim.bo.filetype == 'fugitiveblame', 'blame split did not open for the second fixture')
+  local blame_tab, blame_buf = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_buf()
+  local lines = vim.split(graph_text(), '\n', { trimempty = true })
+  expect(#lines == 2, 'second fixture should blame two lines, got ' .. #lines)
+  local second_line
+  for i, line in ipairs(lines) do
+    local hash = line:match('^%^?[?*]*([0-9a-fA-F]+)')
+    if hash and #hash <= #second and second:sub(1, #hash) == hash then second_line = i end
+  end
+  expect(second_line, 'blame did not attribute a line to the second commit: ' .. graph_text())
+  vim.api.nvim_win_set_cursor(0, { second_line, 0 })
+  local tabs_before = #vim.api.nvim_list_tabpages()
+  local notices = capture_notices(function() press('<CR>') end)
+  expect(#notices == 0, 'blame <CR> on a non-root commit emitted notices: ' .. vim.inspect(notices))
+  local d = wait_diff(tabs_before, 'non-root blame diff')
+  local left_win, right_win = diff_wins()
+  side_by_side(left_win, right_win, 'non-root blame diff')
+  local left_buf, right_buf = vim.api.nvim_win_get_buf(left_win), vim.api.nvim_win_get_buf(right_win)
+  expect(d.origin_tab == blame_tab and d.overview_tab == nil and d.kind == 'blame'
+    and d.base == first and d.target == second, 'non-root blame diff state mismatch: ' .. vim.inspect(d))
+  expect_buf_text(left_buf, show_text(repo, first .. ':f.txt'), 'non-root blame left')
+  expect_buf_text(right_buf, show_text(repo, second .. ':f.txt'), 'non-root blame right')
+  vim.api.nvim_set_current_win(right_win)
+  local close_notices = capture_notices(function() press('q') end)
+  expect(#close_notices == 0, 'closing the non-root blame diff emitted notices: ' .. vim.inspect(close_notices))
+  wait_current_tab(blame_tab, 'non-root blame close')
+  expect(vim.api.nvim_get_current_buf() == blame_buf and vim.bo.filetype == 'fugitiveblame',
+    'closing a non-root blame diff did not return to the blame buffer')
+  vim.cmd('close')
+  use_source()
+end))
+
+check('gd opens a unified index..worktree diff tab for a file buffer', guard(function()
+  use_source()
+  local origin, source = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_buf()
+  local tabs = #vim.api.nvim_list_tabpages()
+  local notices = capture_notices(function() map_callback(' gd') end)
+  expect(#notices == 0, 'gd emitted unexpected notices: ' .. vim.inspect(notices))
+  local d = wait_diff(tabs, 'gd')
+  expect(vim.api.nvim_get_current_tabpage() ~= origin and #vim.api.nvim_list_tabpages() == tabs + 1,
+    'gd did not open exactly one new tab')
+  local left_win, right_win = diff_wins()
+  side_by_side(left_win, right_win, 'gd diff')
+  for _, win in ipairs({ left_win, right_win }) do
+    expect(vim.api.nvim_get_option_value('diff', { win = win }), 'gd window is not in diff mode')
+  end
+  local left_buf, right_buf = vim.api.nvim_win_get_buf(left_win), vim.api.nvim_win_get_buf(right_win)
+  expect(d.wins[1] == left_win and d.wins[2] == right_win
+    and d.buffers[1] == left_buf and d.buffers[2] == right_buf, 'gd diff state order mismatch: ' .. vim.inspect(d))
+  expect(d.origin_tab == origin and d.overview_tab == nil and d.kind == 'index'
+    and d.base == ':0' and d.target == 'WORKTREE' and d.repo == repo_toplevel(root),
+    'gd diff state mismatch: ' .. vim.inspect(d))
+  expect(vim.api.nvim_buf_get_name(left_buf):find('^fugitive://', 1) ~= nil,
+    'gd left pane is not a fugitive index blob: ' .. vim.api.nvim_buf_get_name(left_buf))
+  expect_buf_text(left_buf, run({ 'git', '-C', root, 'cat-file', '-p', ':x.lua' }), 'gd index left side')
+  expect_buf_text(left_buf, 'a\nb2\nc', 'gd index content')
+  expect(right_buf == source and vim.api.nvim_win_get_buf(right_win) == source,
+    'gd right pane is not the original editable worktree buffer')
+  expect(vim.bo[source].modifiable == true and vim.bo[source].readonly == false,
+    'gd worktree buffer is not editable')
+  expect_buf_text(right_buf, 'a\nB\nc', 'gd worktree right side')
+  expect(vim.o.diffopt == 'internal,filler,closeoff,indent-heuristic,algorithm:histogram,inline:char,linematch:60,context:8',
+    'gd changed the effective diffopt')
+  vim.api.nvim_set_current_win(right_win)
+  local close_notices = capture_notices(function() press('q') end)
+  expect(#close_notices == 0, 'closing the gd diff emitted notices: ' .. vim.inspect(close_notices))
+  wait_current_tab(origin, 'gd close')
+  expect(vim.api.nvim_get_current_buf() == source and vim.bo.filetype == 'lua'
+    and vim.api.nvim_buf_get_name(0) == root .. '/x.lua', 'gd close did not return to the source buffer')
+  local leaked = vim.api.nvim_buf_call(source, function()
+    local maps = {}
+    for _, lhs in ipairs({ 'q', '<BS>', '<leader>q' }) do
+      maps[lhs] = vim.fn.maparg(lhs, 'n', false, true).buffer == 1
+    end
+    return maps
+  end)
+  expect(not leaked['q'] and not leaked['<BS>'] and not leaked['<leader>q'],
+    'gd left buffer-local close mappings on the source buffer: ' .. vim.inspect(leaked))
+end))
+
+check('gd on an untracked file opens an empty base against the editable worktree', guard(function()
+  use_source()
+  local untracked = root .. '/untracked.lua'
+  vim.fn.writefile({ 'new file' }, untracked)
+  vim.cmd('edit! ' .. vim.fn.fnameescape(untracked))
+  local origin, source = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_buf()
+  local tabs = #vim.api.nvim_list_tabpages()
+  local notices = capture_notices(function() map_callback(' gd') end)
+  expect(#notices == 0, 'gd on an untracked file emitted notices: ' .. vim.inspect(notices))
+  local d = wait_diff(tabs, 'gd untracked')
+  local left_win, right_win = diff_wins()
+  side_by_side(left_win, right_win, 'gd untracked diff')
+  local left_buf, right_buf = vim.api.nvim_win_get_buf(left_win), vim.api.nvim_win_get_buf(right_win)
+  expect(d.origin_tab == origin and d.base == ':0' and d.target == 'WORKTREE' and d.kind == 'index',
+    'gd untracked state mismatch: ' .. vim.inspect(d))
+  expect(vim.api.nvim_buf_get_name(left_buf):find('^fugitive://', 1) == nil
+    and buf_text(left_buf) == '' and #vim.api.nvim_buf_get_lines(left_buf, 0, -1, false) == 1,
+    'untracked file base must be one empty scratch line')
+  expect(right_buf == source and vim.bo[source].modifiable == true,
+    'untracked worktree right pane must be the editable source buffer')
+  expect_buf_text(right_buf, 'new file', 'untracked worktree right side')
+  vim.api.nvim_set_current_win(right_win)
+  local close_notices = capture_notices(function() press('q') end)
+  expect(#close_notices == 0, 'closing the untracked gd diff emitted notices: ' .. vim.inspect(close_notices))
+  wait_current_tab(origin, 'gd untracked close')
+  expect(vim.api.nvim_get_current_buf() == source and vim.bo.filetype == 'lua',
+    'closing the untracked gd diff did not return to the file')
+  vim.cmd('bdelete!')
+  vim.fn.delete(untracked)
+  use_source()
+end))
+
+check('gD on a root commit opens an empty base against the worktree', guard(function()
+  use_source()
+  vim.cmd('edit! ' .. vim.fn.fnameescape(root_only_repo .. '/only.lua'))
+  local origin, source = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_buf()
+  local tabs = #vim.api.nvim_list_tabpages()
+  local notices = capture_notices(function() map_callback(' gD') end)
+  expect(#notices == 0, 'gD on a root commit emitted notices: ' .. vim.inspect(notices))
+  local d = wait_diff(tabs, 'gD root')
+  local left_win, right_win = diff_wins()
+  side_by_side(left_win, right_win, 'gD root diff')
+  local left_buf, right_buf = vim.api.nvim_win_get_buf(left_win), vim.api.nvim_win_get_buf(right_win)
+  expect(d.origin_tab == origin and d.base == 'HEAD~1' and d.target == 'WORKTREE' and d.kind == 'ancestor',
+    'gD root state mismatch: ' .. vim.inspect(d))
+  expect(vim.api.nvim_buf_get_name(left_buf):find('^fugitive://', 1) == nil
+    and buf_text(left_buf) == '' and #vim.api.nvim_buf_get_lines(left_buf, 0, -1, false) == 1,
+    'root commit gD base must be one empty scratch line')
+  expect(right_buf == source and vim.bo[source].modifiable == true,
+    'gD root right pane must be the editable source buffer')
+  expect_buf_text(right_buf, show_text(root_only_repo, f_only_root .. ':only.lua'), 'gD root right side')
+  vim.api.nvim_set_current_win(right_win)
+  local close_notices = capture_notices(function() press('q') end)
+  expect(#close_notices == 0, 'closing the root gD diff emitted notices: ' .. vim.inspect(close_notices))
+  wait_current_tab(origin, 'gD root close')
+  expect(vim.api.nvim_get_current_buf() == source and vim.bo.filetype == 'lua',
+    'closing the root gD diff did not return to the file')
+  use_source()
+end))
+
 check('CR on a commit opens a read-only overview with full message, stats, and M/A/D/R file rows', guard(function()
   local graph = open_graph(fixture_repo)
   local state = open_commit_overview(graph, 'fixture modify commit', '<CR>')
@@ -1015,11 +1296,13 @@ check('CR on a commit opens a read-only overview with full message, stats, and M
     and vim.bo[buf].modifiable == false and vim.bo[buf].readonly == true,
     'overview buffer is not a read-only scratch buffer')
   expect(not pcall(vim.api.nvim_buf_set_lines, buf, 0, 1, false, { 'changed' }), 'overview buffer is editable')
-  for _, lhs in ipairs({ '<CR>', 'o', 'q', ']f', '[f', '<LeftRelease>' }) do
+  for _, lhs in ipairs({ '<CR>', 'o', 'q', '<leader>q', ']f', '[f', '<LeftRelease>' }) do
     local map = vim.fn.maparg(lhs, 'n', false, true)
     expect(map.buffer == 1 and type(map.callback) == 'function' and map.desc ~= nil and map.desc ~= '',
       'overview buffer-local mapping missing for ' .. lhs)
   end
+  expect(vim.fn.maparg('<leader>q', 'n', false, true).desc == 'Close Review Tab',
+    'overview <leader>q desc mismatch: ' .. vim.inspect(vim.fn.maparg('<leader>q', 'n', false, true)))
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   expect(lines[1] == 'commit ' .. short, 'overview first line is ' .. tostring(lines[1]))
   for _, expected in ipairs({
@@ -1080,6 +1363,72 @@ check('CR on a commit opens a read-only overview with full message, stats, and M
   expect(file_lines[1] == #lines - #state.files + 1, 'file rows are not the trailing six lines')
   expect(vim.api.nvim_win_get_cursor(state.win)[1] == file_lines[1],
     'overview cursor did not start on the first file row: ' .. vim.api.nvim_win_get_cursor(state.win)[1])
+  -- Overview highlights: header lines, file status fields, and per-file stats.
+  expect(vim.api.nvim_get_namespaces()['commit-review'], 'commit-review highlight namespace is missing')
+  local marks = overview_marks(buf)
+  expect(#marks > 0, 'overview has no highlight extmarks')
+  for _, m in ipairs(marks) do
+    local line = lines[m.lnum]
+    expect(line ~= nil, 'highlight mark on missing line: ' .. vim.inspect(m))
+    expect(m.start_col >= 0 and m.end_col >= m.start_col and m.end_col <= #line,
+      ('highlight mark out of bounds: line %d cols [%d, %d) for %d-byte line')
+        :format(m.lnum, m.start_col, m.end_col, #line))
+  end
+  expect(has_mark(marks, 1, 'Title', 0, #lines[1]),
+    'first overview line is not fully highlighted as Title: ' .. vim.inspect(marks))
+  local author_row, date_row, subject_header_row, changed_row
+  for i, line in ipairs(lines) do
+    if line:match('^Author:  ') then author_row = i
+    elseif line:match('^Date:    ') then date_row = i
+    elseif line:match('^Subject: ') then subject_header_row = i
+    elseif line:match('^Changed files %(') then changed_row = i
+    end
+  end
+  expect(author_row and date_row and subject_header_row and changed_row,
+    'overview header rows are missing')
+  expect(has_mark(marks, author_row, 'Comment', 0, #lines[author_row]),
+    'Author line is not fully highlighted as Comment')
+  expect(has_mark(marks, date_row, 'Comment', 0, #lines[date_row]),
+    'Date line is not fully highlighted as Comment')
+  expect(has_mark(marks, subject_header_row, 'Title', 0, #lines[subject_header_row]),
+    'Subject line is not fully highlighted as Title')
+  expect(has_mark(marks, changed_row, 'Title', 0, #lines[changed_row]),
+    'Changed files header is not fully highlighted as Title')
+  for _, m in ipairs(marks) do
+    expect(m.lnum ~= body1_row, 'commit message body line must not be highlighted: ' .. vim.inspect(m))
+  end
+  local file_cases = {
+    { 'added.lua', 'DiffAdd', '+3', '-0' },
+    { 'base.lua', 'DiffChange', '+2', '-2' },
+    { 'blob.bin', 'DiffChange', nil, nil, 'binary' },
+    { 'delete-me.lua', 'DiffDelete', '+0', '-2' },
+    { 'dir with space/中文 名.lua', 'DiffChange', '+1', '-1' },
+    { 'old-name.lua', 'Identifier', '+0', '-0' },
+  }
+  for _, case in ipairs(file_cases) do
+    local path, status_group, plus, minus, binary = case[1], case[2], case[3], case[4], case[5]
+    local row = row_for_file(state, path)
+    local line = lines[row]
+    local idx = state.line_to_file[tostring(row)]
+    local status = state.files[idx].status
+    expect(has_mark(marks, row, status_group, 2, 2 + #status),
+      ('file %s row %d is missing status highlight %s: %s'):format(path, row, status_group, line))
+    if binary then
+      expect(has_mark(marks, row, 'Comment', #line - #binary, #line),
+        ('binary file %s row %d is missing binary stat highlight: %s'):format(path, row, line))
+    else
+      local suffix = plus .. ' ' .. minus
+      expect(line:sub(-#suffix) == suffix,
+        ('unexpected stat text for %s: %s'):format(path, line))
+      local plus_start = #line - #suffix
+      local plus_end = plus_start + #plus
+      local minus_start = plus_end + 1
+      expect(has_mark(marks, row, 'DiffAdd', plus_start, plus_end),
+        ('file %s row %d is missing +stat DiffAdd highlight: %s'):format(path, row, line))
+      expect(has_mark(marks, row, 'DiffDelete', minus_start, #line),
+        ('file %s row %d is missing -stat DiffDelete highlight: %s'):format(path, row, line))
+    end
+  end
   close_overview_with_q(state, graph)
   close_graph(graph.origin)
 end))
@@ -1206,6 +1555,55 @@ check('q on the overview closes it and restores the Flog graph tab', guard(funct
   expect(not vim.api.nvim_tabpage_is_valid(overview.tab), 'overview tab is still valid after q without origin')
   expect(#vim.api.nvim_list_tabpages() == graph.tabs, 'overview q without origin left tabs behind')
   use_source()
+end))
+
+check('<leader>q closes the whole review tab from the overview and from a diff', guard(function()
+  local graph = open_graph(fixture_repo)
+  local overview = open_commit_overview(graph, 'fixture modify commit', '<CR>')
+  local leader = vim.fn.maparg('<leader>q', 'n', false, true)
+  expect(leader.buffer == 1 and type(leader.callback) == 'function' and leader.desc == 'Close Review Tab',
+    'overview <leader>q mapping mismatch: ' .. vim.inspect(leader))
+  local notices = capture_notices(function() press(' q') end)
+  expect(#notices == 0, 'overview <leader>q emitted notices: ' .. vim.inspect(notices))
+  wait_current_tab(graph.tab, 'overview <leader>q')
+  expect(vim.api.nvim_get_current_buf() == graph.buf and vim.bo.filetype == 'floggraph',
+    'overview <leader>q did not restore the Flog graph buffer')
+  expect(not vim.api.nvim_tabpage_is_valid(overview.tab), 'overview tab is still valid after <leader>q')
+
+  overview = open_commit_overview(graph, 'fixture modify commit', '<CR>')
+  local d, row = open_file_diff(overview, 'base.lua')
+  local left_win, right_win = diff_wins()
+  local left_buf, right_buf = vim.api.nvim_win_get_buf(left_win), vim.api.nvim_win_get_buf(right_win)
+  local diff_tab = vim.api.nvim_get_current_tabpage()
+  for _, buf in ipairs({ left_buf, right_buf }) do
+    local map = vim.api.nvim_buf_call(buf, function() return vim.fn.maparg('<leader>q', 'n', false, true) end)
+    expect(map.buffer == 1 and type(map.callback) == 'function' and map.desc == 'Close Diff Tab',
+      'diff buffer <leader>q mapping mismatch: ' .. vim.inspect(map))
+  end
+  vim.api.nvim_set_current_win(left_win)
+  close_diff_to_overview(overview, row, ' q')
+  expect(not vim.api.nvim_tabpage_is_valid(diff_tab), 'diff tab is still valid after left-pane <leader>q')
+  for _, buf in ipairs({ left_buf, right_buf }) do
+    if vim.api.nvim_buf_is_valid(buf) then
+      local map = vim.api.nvim_buf_call(buf, function() return vim.fn.maparg('<leader>q', 'n', false, true) end)
+      expect(map.buffer ~= 1, 'diff buffer <leader>q mapping leaked after closing the left-pane diff')
+    end
+  end
+  d, row = open_file_diff(overview, 'added.lua')
+  left_win, right_win = diff_wins()
+  left_buf, right_buf = vim.api.nvim_win_get_buf(left_win), vim.api.nvim_win_get_buf(right_win)
+  diff_tab = vim.api.nvim_get_current_tabpage()
+  vim.api.nvim_set_current_win(right_win)
+  close_diff_to_overview(overview, row, ' q')
+  expect(not vim.api.nvim_tabpage_is_valid(diff_tab), 'diff tab is still valid after right-pane <leader>q')
+  for _, buf in ipairs({ left_buf, right_buf }) do
+    if vim.api.nvim_buf_is_valid(buf) then
+      local map = vim.api.nvim_buf_call(buf, function() return vim.fn.maparg('<leader>q', 'n', false, true) end)
+      expect(map.buffer ~= 1, 'diff buffer <leader>q mapping leaked after closing the right-pane diff')
+    end
+  end
+  close_overview_with_q(overview, graph)
+  close_graph(graph.origin)
 end))
 
 check('closing the overview tab manually keeps closing a diff safe and returns to the Flog tab', guard(function()
@@ -1510,6 +1908,10 @@ check('R on the task first commit opens a range overview and diffs its first par
   local text = table.concat(lines, '\n')
   expect(lines[1] == ('range %s..%s'):format(base_short, target_short),
     'range header is ' .. tostring(lines[1]) .. ', want ' .. ('range %s..%s'):format(base_short, target_short))
+  local marks = overview_marks(overview.buf)
+  expect(has_mark(marks, 1, 'Title', 0, #lines[1]), 'range header is not fully highlighted as Title')
+  local a_row = row_for_file(overview, 'a.lua')
+  expect(has_mark(marks, a_row, 'DiffChange', 2, 3), 'range a.lua row is missing its status highlight')
   expect(not text:find('Author:', 1, true) and not text:find('Subject:', 1, true),
     'range overview must not render commit metadata: ' .. text)
   expect(line_present(lines, 'Changed files (4)'), 'range overview misses Changed files (4)')

@@ -13,6 +13,7 @@ local config = require("md-agenda.config")
 local date = require("md-agenda.date")
 local edit = require("md-agenda.edit")
 local scan = require("md-agenda.scan")
+local parse = require("md-agenda.parse")
 local ui = require("md-agenda.ui")
 
 local uv = vim.uv
@@ -1009,6 +1010,141 @@ check("partial template overrides merge while entries without templates are reje
     if notice.level == vim.log.levels.WARN and notice.message:find("template", 1, true) then saw_warning = true end
   end
   expect(saw_warning, "template missing template field did not warn: " .. vim.inspect(notifications))
+end)
+
+check("list-valued template entries are rejected without wiping defaults", function()
+  new_case()
+  notifications = {}
+  config.setup({ templates = { default = { "# [ ] %?" } } })
+  local cfg = config.get()
+  expect(cfg.templates.default and cfg.templates.default.template == "# [ ][%^{from}] %?",
+    "list template entry wiped default: " .. vim.inspect(cfg.templates))
+  local warned = false
+  for _, notice in ipairs(notifications) do
+    if notice.level == vim.log.levels.WARN and notice.message:find("templates", 1, true) then warned = true end
+  end
+  expect(warned, "list template entry did not warn: " .. vim.inspect(notifications))
+end)
+
+check("calendar min_step above 60 is rejected", function()
+  new_case()
+  notifications = {}
+  config.setup({ calendar = { min_step = 61 } })
+  local cfg = config.get()
+  expect(cfg.calendar.min_step == 5,
+    "min_step above 60 was accepted: " .. vim.inspect(cfg.calendar))
+  local warned = false
+  for _, notice in ipairs(notifications) do
+    if notice.level == vim.log.levels.WARN and notice.message:find("min_step", 1, true) then warned = true end
+  end
+  expect(warned, "min_step above 60 did not warn: " .. vim.inspect(notifications))
+  for _, step in ipairs({ 0, 61, 120, 5, 60 }) do
+    for _, start in ipairs({ 0, 1, 30, 59 }) do
+      local _, minute = calendar.step_time(9, start, "min", -1, step)
+      expect(minute >= 0 and minute < 60,
+        ("step_time emitted invalid minute for step=%d start=%d: %d"):format(step, start, minute))
+    end
+  end
+end)
+
+check("capture placeholders accept non-ASCII and space names", function()
+  new_case()
+  local original_input_text = ui.input_text
+  local prompts = {}
+  local out
+  local ok, err = xpcall(function()
+    ui.input_text = function(name, cb)
+      table.insert(prompts, name)
+      cb("value-" .. name)
+    end
+    capture.render("%^{项目} %^{project name}", function(text) out = text end)
+  end, debug.traceback)
+  ui.input_text = original_input_text
+  if not ok then error(err, 0) end
+  expect(vim.deep_equal(prompts, { "项目", "project name" }),
+    "non-ASCII/space placeholders were not prompted: " .. vim.inspect(prompts))
+  expect(out == "value-项目 value-project name",
+    "non-ASCII/space placeholder render mismatch: " .. vim.inspect(out))
+end)
+
+check("task-line recognition requires whitespace after the marker region", function()
+  new_case()
+  expect(parse.is_task_line("# [ ][2026-01-01]NoSpace") == false,
+    "no-whitespace task line was accepted by parse")
+  expect(parse.is_task_line("# [ ][2026-01-01] Valid") == true,
+    "valid task line was rejected by parse")
+  expect(parse.is_task_line("# [ ][2026-01-01][tag][] Valid") == true,
+    "task line with extra bracket groups was rejected by parse")
+  expect(parse.is_task_line("# [ ][2026-01-01][tag][]NoSpace") == false,
+    "no-whitespace line with extra brackets was accepted by parse")
+end)
+
+check("loaded hardlink aliases cannot bypass conflict checks", function()
+  local dir = new_case()
+  local notes = dir .. "/notes"
+  vim.fn.mkdir(notes, "p")
+  local a = notes .. "/hard-a.md"
+  local alias = dir .. "/hard-alias.md"
+  local task_a = "# [ ][2026-01-01] Loaded hardlink alpha"
+  write(a, { task_a })
+  expect(uv.fs_link(a, alias), "could not create hardlink alias")
+  config.setup({ scan_dirs = { notes }, capture_file = dir .. "/capture.md",
+    templates = { default = { desc = "Task", template = "# [ ][] Captured" } } })
+  local alias_buf = vim.fn.bufadd(alias)
+  vim.fn.bufload(alias_buf)
+  vim.api.nvim_buf_set_lines(alias_buf, -1, -1, false, { "unsaved hardlink edit" })
+  bulk.open(" ")
+  local buf = vim.api.nvim_get_current_buf()
+  replace_task_lines(buf, { ["Loaded hardlink alpha"] = "# [ ][2026-01-01] Loaded hardlink edited" })
+  expect(bulk.writeback(buf) == false,
+    "modified loaded hardlink alias was ignored: " .. vim.inspect(notifications))
+  expect(read(a)[1] == task_a, "writeback modified source behind loaded hardlink alias")
+  vim.bo[buf].modified = false
+  vim.bo[alias_buf].modified = false
+  vim.api.nvim_buf_set_lines(alias_buf, 0, -1, false, { task_a })
+  vim.bo[alias_buf].modified = false
+  bulk.open(" ")
+  buf = vim.api.nvim_get_current_buf()
+  replace_task_lines(buf, { ["Loaded hardlink alpha"] = "# [ ][2026-01-01] Loaded hardlink edited" })
+  expect(bulk.writeback(buf) == true,
+    "unmodified loaded hardlink writeback failed: " .. vim.inspect(notifications))
+  expect(read(alias_buf and alias)[1] == "# [ ][2026-01-01] Loaded hardlink edited",
+    "hardlink source was not written: " .. vim.inspect(read(alias)))
+  local alias_lines = vim.api.nvim_buf_get_lines(alias_buf, 0, -1, false)
+  expect(alias_lines[1] == "# [ ][2026-01-01] Loaded hardlink edited",
+    "unmodified loaded hardlink buffer became stale: " .. vim.inspect(alias_lines))
+end)
+
+check("env vars in scan_dirs and capture_file expand at config boundary", function()
+  local dir = new_case()
+  local notes = dir .. "/env-notes"
+  vim.fn.mkdir(notes, "p")
+  write(notes .. "/env.md", { "# [ ][2026-01-01] Env config task" })
+  local previous = vim.env.MD_AGENDA_TEST_DIR
+  vim.env.MD_AGENDA_TEST_DIR = notes
+  local ok, err = xpcall(function()
+    config.setup({ scan_dirs = { "$MD_AGENDA_TEST_DIR" },
+      capture_file = "${MD_AGENDA_TEST_DIR}/%Y-%m-%d.md",
+      templates = { default = { desc = "Task", template = "# [ ][] Captured" } } })
+    local items = agenda.collect()
+    expect(#items == 1 and items[1].title == "Env config task",
+      "env var scan_dirs did not expand: " .. vim.inspect(items))
+    expect(capture.resolve_target_file() == notes .. "/" .. os.date("%Y-%m-%d") .. ".md",
+      "env var capture_file did not expand: " .. capture.resolve_target_file())
+    expect(scan.canonical_path(dir .. "/money$100.md") == dir .. "/money$100.md",
+      "literal dollar filename was expanded again")
+  end, debug.traceback)
+  if previous == nil then vim.env.MD_AGENDA_TEST_DIR = nil else vim.env.MD_AGENDA_TEST_DIR = previous end
+  if not ok then error(err, 0) end
+end)
+
+check("newline filenames in scan dirs are parsed without misattribution", function()
+  local dir = new_case()
+  local weird = dir .. "/new\nline.md"
+  write_bytes(weird, "# [ ][2026-01-01] Newline name task\n")
+  local items = agenda.collect()
+  expect(#items == 1 and items[1].title == "Newline name task",
+    "newline filename task was dropped or misattributed: " .. vim.inspect(items))
 end)
 
 check("capture named placeholders accept identifier characters", function()

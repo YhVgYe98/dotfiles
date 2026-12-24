@@ -61,7 +61,8 @@
                loc (. mark 1)
                lcount (vim.api.nvim_buf_line_count 0)]
            (when (and (> loc 0) (<= loc lcount))
-                      (pcall vim.api.nvim_win_set_cursor 0 mark)))})
+                      (pcall vim.api.nvim_win_set_cursor 0 mark))
+           nil)})
 
 
 (vim.api.nvim_create_autocmd "BufWritePre" {
@@ -72,7 +73,8 @@
                dir (vim.fn.expand "<afile>:p:h")]
            (when (and (= (path:find "^%a+://") nil)
                       (= (vim.fn.isdirectory dir) 0))
-             (pcall vim.fn.mkdir dir "p")))})
+             (pcall vim.fn.mkdir dir "p"))
+           nil)})
 
 
 ;;;;;;;;; KEYMAPS ;;;;;;;;;;;

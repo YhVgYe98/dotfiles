@@ -44,7 +44,9 @@ end
 --- @param min_step number  分钟步长,默认 5
 --- @return number, number  新 hour, min
 function M.step_time(hour, min, part, dir, min_step)
-  min_step = min_step or 5
+  if type(min_step) ~= "number" or min_step % 1 ~= 0 or min_step < 1 or min_step > 60 then
+    min_step = 5
+  end
   if part == "hour" then
     return (hour + dir) % 24, min
   end

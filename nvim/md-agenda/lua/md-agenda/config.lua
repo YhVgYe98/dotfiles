@@ -89,8 +89,8 @@ local function validate_options(opts)
       end
       if calendar.min_step ~= nil then
         local value = calendar.min_step
-        if type(value) ~= "number" or value % 1 ~= 0 or value < 1 then
-          warn("配置 calendar.min_step 必须为正整数,已使用默认值")
+        if type(value) ~= "number" or value % 1 ~= 0 or value < 1 or value > 60 then
+          warn("配置 calendar.min_step 必须为 1..60 的整数,已使用默认值")
           calendar.min_step = nil
         end
       end
@@ -106,6 +106,8 @@ local function validate_options(opts)
       for key, tpl in pairs(clean.templates) do
         if type(key) ~= "string" or key == "" or type(tpl) ~= "table" then
           warn(("配置 templates.%s 无效,已忽略"):format(tostring(key)))
+        elseif vim.islist(tpl) and next(tpl) ~= nil then
+          warn(("配置 templates.%s 必须为映射表,已忽略"):format(tostring(key)))
         elseif tpl.template ~= nil and (type(tpl.template) ~= "string" or tpl.template == "") then
           warn(("配置 templates.%s 无效,已忽略"):format(tostring(key)))
         elseif tpl.desc ~= nil and type(tpl.desc) ~= "string" then

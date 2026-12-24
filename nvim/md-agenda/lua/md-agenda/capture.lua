@@ -13,7 +13,7 @@ local function find_next_ph(s, from)
   local rest = s:sub(p + 1)
   -- %^{name}: % 后跟 ^{name}
   if rest:match("^%^%b{}") then
-    local name = rest:match("^%^%{([%w_-]+)%}")
+    local name = rest:match("^%^%{([^}]+)%}")
     if name then
       local matched = rest:match("^%^%b{}")
       return { pos = p, len = 1 + #matched, kind = "named", name = name }
@@ -126,7 +126,7 @@ function M.resolve_target_file()
   local cfg = config.get()
   local tmpl = cfg.capture_file or "~/notes/journal/%Y-%m-%d.md"
   local expanded = os.date(tmpl)
-  return scan.canonical_path(expanded)
+  return scan.canonical_path(scan.expand_config_path(expanded))
 end
 
 --- 执行 task 插入:选模板 → 渲染 → 在当前 buffer 光标行上方插入 → 定位光标。

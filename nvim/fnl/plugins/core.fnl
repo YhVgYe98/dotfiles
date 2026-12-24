@@ -116,7 +116,7 @@
               (vim.cmd "doautoall nvim.lsp.enable FileType")
               (vim.notify "LSP: 已启动" vim.log.levels.INFO))
             (vim.notify "LSP: 当前会话未启用 LSP, 无法启动 (请检查 NVIM_NO_LSP/NVIM_APPNAME 或可用配置)" vim.log.levels.WARN))
-        (if (and lsp-enabled (= (vim.fn.exists "#nvim.lsp.enable#FileType") 1))
+        (if lsp-enabled
             (do
               (each [_ client (ipairs (vim.lsp.get_clients))]
                 (client:stop))
@@ -260,5 +260,7 @@
                        (set lint-timer (vim.uv.new_timer))
                        (lint-timer:start 1000 0 #(do
                            (lint-timer:stop)
-                           (vim.schedule #(lint.try_lint)))))}))))))
+                           (vim.schedule #(lint.try_lint))))
+                       ;; 回调必须返回 nil; 返回 timer:start 的真值会让 Neovim 删除 autocmd。
+                       nil)}))))))
 PKG

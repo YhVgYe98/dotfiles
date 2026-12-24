@@ -5,12 +5,20 @@ local data_dir = vim.fn.stdpath('data')
 local fennel_version = "1.6.1"
 local fennel_name = "fennel-" .. fennel_version .. ".lua"
 local fennel_path = vim.fs.joinpath(data_dir, fennel_name)
-local fennel_temp_path = vim.fs.joinpath(cache_dir, fennel_name)
+local fennel_temp_path = vim.fs.joinpath(cache_dir,
+    fennel_name .. "." .. vim.fn.getpid() .. "." .. tostring(vim.uv.hrtime()) .. ".tmp")
+
+local function ensure_dir(dir)
+    if vim.fn.isdirectory(dir) == 0 then
+        -- 并发首次启动时另一个 nvim 可能已创建目录;忽略 mkdir 竞态错误。
+        pcall(vim.fn.mkdir, dir, "p")
+    end
+end
 
 -- 下载 fennel.lua
 if vim.fn.filereadable(fennel_path) == 0 then
-    vim.fn.mkdir(cache_dir, "p")
-    vim.fn.mkdir(data_dir, "p")
+    ensure_dir(cache_dir)
+    ensure_dir(data_dir)
 
     local url = "https://fennel-lang.org/downloads/fennel-" .. fennel_version .. ".lua"
     print("Downloading Fennel compiler...")
@@ -23,8 +31,14 @@ if vim.fn.filereadable(fennel_path) == 0 then
 
     local success, err = os.rename(fennel_temp_path, fennel_path)
     if not success then
-        vim.notify("Download success but failed to move file: " .. err, vim.log.levels.ERROR)
-        return nil
+        if vim.fn.filereadable(fennel_path) == 1 then
+            -- 另一个并发实例已成功发布,丢弃本次临时文件即可。
+            vim.fn.delete(fennel_temp_path)
+        else
+            vim.fn.delete(fennel_temp_path)
+            vim.notify("Download success but failed to move file: " .. err, vim.log.levels.ERROR)
+            return nil
+        end
     end
     print("Fennel compiler download success!")
 end

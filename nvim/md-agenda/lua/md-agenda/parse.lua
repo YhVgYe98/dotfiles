@@ -12,6 +12,18 @@ local date = require("md-agenda.date")
 M.LINE_PAT = "^#+%s%[(.)%]%[(.-)%](.*)$"
 local LINE_PAT = M.LINE_PAT
 
+-- 标记区(ts + 紧贴的额外方括号)之后必须出现空白,与 scan.RG_PATTERN 保持一致。
+-- 标题本身可以以 [ 开头(如 [tag] title),这里只消费紧贴标记区的括号组。
+local function marker_boundary_valid(rest)
+  local tail = rest
+  while tail:sub(1, 1) == "[" do
+    local group, after = tail:match("^(%b[])(.*)$")
+    if not group then return false end
+    tail = after
+  end
+  return tail:match("^%s") ~= nil
+end
+
 --- heading 级别(任何级别 heading,不必带 [c][ts] 标记)。
 --- org 语义:heading 判定纯粹看 # 数量,与 TODO 关键字无关。
 --- @param line string
@@ -25,7 +37,8 @@ end
 --- @param line string
 --- @return boolean
 function M.is_task_line(line)
-  return line:match(LINE_PAT) ~= nil
+  local state, _, rest = line:match(LINE_PAT)
+  return state ~= nil and marker_boundary_valid(rest)
 end
 
 --- 解析单个 block
@@ -37,6 +50,7 @@ function M.parse_block(block)
 
   local state, ts, rest = first:match(LINE_PAT)
   if not state then return nil end
+  if not marker_boundary_valid(rest) then return nil end
 
   local when = date.parse_when(ts)
   if when == nil then return nil end

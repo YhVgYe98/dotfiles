@@ -21,18 +21,70 @@
 (local remote-read-command
   (.. "sh -c 'd=\"" remote-dir "\"; if [ -f \"$d/workspaces\" ]; then cat \"$d/workspaces\"; fi'"))
 (local remote-write-command
-  (.. "sh -c 'umask 077; d=\"" remote-dir "\"; if [ -L \"$d\" ]; then exit 3; fi; if [ -e \"$d\" ] && [ ! -d \"$d\" ]; then exit 3; fi; if [ ! -d \"$d\" ]; then mkdir -p \"$d\" || exit 1; chmod 700 \"$d\" 2>/dev/null || true; fi; tmp=$(mktemp \"$d/" request-filename ".XXXXXX\") || exit 1; trap \"rm -f \\\"$tmp\\\"\" EXIT HUP INT TERM; cat > \"$tmp\" || exit 1; if ln \"$tmp\" \"$d/" request-filename "\" 2>/dev/null; then rm -f \"$tmp\"; trap - EXIT HUP INT TERM; else exit 2; fi'"))
+  (.. "sh -c 'umask 077; d=\"" remote-dir "\"; f=\"$d/" request-filename "\"; "
+      "if [ -L \"$d\" ]; then exit 3; fi; "
+      "if [ -e \"$d\" ] && [ ! -d \"$d\" ]; then exit 3; fi; "
+      "if [ ! -d \"$d\" ]; then mkdir -p \"$d\" || exit 1; chmod 700 \"$d\" 2>/dev/null || true; fi; "
+      "if [ -L \"$f\" ]; then echo \"refusing symlink request path\" >&2; exit 1; fi; "
+      "if [ -e \"$f\" ]; then if [ ! -f \"$f\" ]; then echo \"refusing non-regular request path\" >&2; exit 1; fi; "
+      "if [ -n \"$(find \"$f\" -prune -mmin +5 -print 2>/dev/null)\" ]; then rm -f \"$f\" || exit 1; else exit 2; fi; fi; "
+      "tmp=$(mktemp \"$d/" request-filename ".XXXXXX\") || exit 1; "
+      "trap \"rm -f \\\"$tmp\\\"\" EXIT HUP INT TERM; "
+      "cat > \"$tmp\" || exit 1; "
+      "if ln \"$tmp\" \"$f\" 2>/dev/null; then rm -f \"$tmp\"; trap - EXIT HUP INT TERM; "
+      "else if [ -e \"$f\" ] || [ -L \"$f\" ]; then exit 2; else exit 1; fi; fi'"))
 (local remote-delete-command
   (.. "sh -c 'd=\"" remote-dir "\"; f=\"$d/" request-filename "\"; if [ -f \"$f\" ] && cmp -s - \"$f\"; then rm -f \"$f\"; fi'"))
 (local ssh-wait-ms 8000)
+(local request-ttl-seconds 300)
 
 (fn contains-newline? [value]
   (and (= (type value) :string)
        (or (not= nil (value:find "\n" 1 true))
            (not= nil (value:find "\r" 1 true)))))
 
+(fn contains-unsafe? [value]
+  (and (= (type value) :string)
+       (or (contains-newline? value)
+           (not= nil (value:find (string.char 0) 1 true)))))
+
 (lambda normalize [path]
   (or (vim.uv.fs_realpath path) (vim.fn.fnamemodify path ":p")))
+
+(fn dir-has-unsafe-entry? [dir]
+  (let [handle (vim.uv.fs_scandir dir)]
+    (if (not handle)
+        false
+        (do
+          (var found false)
+          (var running true)
+          (while running
+            (let [(name _) (vim.uv.fs_scandir_next handle)]
+              (if name
+                  (when (contains-unsafe? name)
+                    (set found true)
+                    (set running false))
+                  (set running false))))
+          found))))
+
+(fn registry-has-unsafe-dir? []
+  (let [path (.. (vim.fn.stdpath :data) "/workspaces")
+        f (io.open path "rb")
+        data (if f (let [content (f:read "*a")] (f:close) content) "")]
+    (var unsafe false)
+    (each [_ line (ipairs (vim.split data "\n" {:plain true}))]
+      (when (not unsafe)
+        (let [fields (vim.split line (string.char 0) {:plain true})
+              name (. fields 1)
+              dir-path (. fields 2)
+              kind (. fields 4)]
+          (when (and (= kind "directory") dir-path)
+            (when (or (contains-unsafe? name)
+                      (contains-unsafe? dir-path)
+                      (contains-unsafe? (normalize dir-path))
+                      (dir-has-unsafe-entry? dir-path))
+              (set unsafe true))))))
+    unsafe))
 
 (lambda record-tab-context [name path]
   (tset vim.t :workspace_name name)
@@ -112,27 +164,32 @@
               (when (= stat.type "link") (vim.fn.delete path))
               (vim.notify "Workspaces: ignored invalid remote workspace request"
                           vim.log.levels.WARN))
-            (let [claim (.. path ".claim." (tostring (vim.uv.os_getpid))
-                            "." (tostring (vim.uv.hrtime)))]
-              (let [(ok renamed) (pcall vim.uv.fs_rename path claim)]
-                (when (and ok renamed)
-                  (let [claim-stat (vim.uv.fs_lstat claim)]
-                    (if (and claim-stat (= claim-stat.type "file"))
-                        (let [(read-ok content) (pcall #(table.concat (vim.fn.readfile claim) "\n"))]
-                          (vim.fn.delete claim)
-                          (if (not read-ok)
-                              (vim.notify (.. "Workspaces: failed to read remote workspace request: " (tostring content))
-                                          vim.log.levels.ERROR)
-                              (let [(decode-ok request) (pcall vim.json.decode content)]
-                                (if (and decode-ok (= (type request) :table)
-                                         (= (type request.name) :string) (not= request.name ""))
-                                    (vim.schedule #(open-remote-request request.name))
-                                    (vim.notify "Workspaces: ignored invalid remote workspace request"
-                                                vim.log.levels.WARN)))))
-                        (do
-                          (vim.fn.delete claim)
-                          (vim.notify "Workspaces: ignored invalid remote workspace request"
-                                      vim.log.levels.WARN))))))))))))
+            (if (> (- (os.time) (or (and stat.mtime stat.mtime.sec) 0)) request-ttl-seconds)
+                (do
+                  (vim.fn.delete path)
+                  (vim.notify "Workspaces: ignored expired remote workspace request"
+                              vim.log.levels.WARN))
+                (let [claim (.. path ".claim." (tostring (vim.uv.os_getpid))
+                                "." (tostring (vim.uv.hrtime)))]
+                  (let [(ok renamed) (pcall vim.uv.fs_rename path claim)]
+                    (when (and ok renamed)
+                      (let [claim-stat (vim.uv.fs_lstat claim)]
+                        (if (and claim-stat (= claim-stat.type "file"))
+                            (let [(read-ok content) (pcall #(table.concat (vim.fn.readfile claim) "\n"))]
+                              (vim.fn.delete claim)
+                              (if (not read-ok)
+                                  (vim.notify (.. "Workspaces: failed to read remote workspace request: " (tostring content))
+                                              vim.log.levels.ERROR)
+                                  (let [(decode-ok request) (pcall vim.json.decode content)]
+                                    (if (and decode-ok (= (type request) :table)
+                                             (= (type request.name) :string) (not= request.name ""))
+                                        (vim.schedule #(open-remote-request request.name))
+                                        (vim.notify "Workspaces: ignored invalid remote workspace request"
+                                                    vim.log.levels.WARN)))))
+                            (do
+                              (vim.fn.delete claim)
+                              (vim.notify "Workspaces: ignored invalid remote workspace request"
+                                          vim.log.levels.WARN)))))))))))))
 
 (lambda setup []
   (call-at :workspaces :setup
@@ -166,7 +223,7 @@
       (let [original-rename ws-mod.rename]
         (tset ws-mod :rename
               (lambda [name new-name]
-                (if (or (contains-newline? name) (contains-newline? new-name))
+                (if (or (contains-unsafe? name) (contains-unsafe? new-name))
                     (vim.notify "Workspaces: name cannot contain newlines" vim.log.levels.WARN)
                     (let [duplicate (do
                                       (var found false)
@@ -183,10 +240,40 @@
       (let [original-add ws-mod.add]
         (tset ws-mod :add
               (fn [path name]
-                (if (or (contains-newline? path) (contains-newline? name))
-                    (vim.notify "Workspaces: path and name cannot contain newlines" vim.log.levels.WARN)
-                    (original-add path name))))
-        (tset ws-mod :_safe_add_installed true))))
+                (let [resolved (normalize (or path (vim.fn.getcwd)))]
+                  (if (or (contains-unsafe? path) (contains-unsafe? name) (contains-unsafe? resolved))
+                      (vim.notify "Workspaces: path and name cannot contain newlines" vim.log.levels.WARN)
+                      (original-add path name)))))
+        (tset ws-mod :_safe_add_installed true)))
+    (when (not ws-mod._safe_add_swap_installed)
+      (let [original-add-swap ws-mod.add_swap]
+        (tset ws-mod :add_swap
+              (fn [name path]
+                (let [resolved (if path (normalize path)
+                                   name (normalize name)
+                                   (normalize (vim.fn.getcwd)))]
+                  (if (or (contains-unsafe? name) (contains-unsafe? path) (contains-unsafe? resolved))
+                      (vim.notify "Workspaces: path and name cannot contain newlines" vim.log.levels.WARN)
+                      (original-add-swap name path)))))
+        (tset ws-mod :_safe_add_swap_installed true)))
+    (when (not ws-mod._safe_add_dir_installed)
+      (let [original-add-dir ws-mod.add_dir]
+        (tset ws-mod :add_dir
+              (fn [path]
+                (let [resolved (normalize (or path (vim.fn.getcwd)))]
+                  (if (or (contains-unsafe? path) (contains-unsafe? resolved)
+                          (dir-has-unsafe-entry? resolved))
+                      (vim.notify "Workspaces: path and name cannot contain newlines" vim.log.levels.WARN)
+                      (original-add-dir path)))))
+        (tset ws-mod :_safe_add_dir_installed true)))
+    (when (not ws-mod._safe_sync_installed)
+      (let [original-sync ws-mod.sync_dirs]
+        (tset ws-mod :sync_dirs
+              (fn []
+                (if (registry-has-unsafe-dir?)
+                    (vim.notify "Workspaces: refusing to sync directories containing newlines" vim.log.levels.WARN)
+                    (original-sync))))
+        (tset ws-mod :_safe_sync_installed true))))
   (let [group (vim.api.nvim_create_augroup "workspace-remote-request" {:clear true})]
     (when (= vim.env.NVIM_APPNAME remote-appname)
       (vim.api.nvim_create_autocmd "UIEnter" {:group group :callback maybe-open-remote-request})

@@ -151,6 +151,16 @@ check("R9: the first save formats and lints a new Go file through fake CLIs", fu
   expect(select(2, log:gsub("golangci%-lint run", "")) == 1, "golangci-lint run did not execute exactly once: " .. log)
   expect(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, true), "\n"):find("func main", 1, true),
     "fake formatter output was not applied")
+  vim.cmd.write()
+  expect(vim.wait(10000, function()
+    local log2 = read_all(vim.env.CONFIG_SPEC_LOG)
+    return select(2, log2:gsub("golangci%-lint run", "")) >= 2
+      and select(2, log2:gsub("gofumpt", "")) >= 2
+  end, 50) == true, "second-save formatter/linter calls missing: " .. read_all(vim.env.CONFIG_SPEC_LOG))
+  local log2 = read_all(vim.env.CONFIG_SPEC_LOG)
+  expect(select(2, log2:gsub("gofumpt", "")) == 2, "gofumpt did not run on second save: " .. log2)
+  expect(select(2, log2:gsub("golangci%-lint run", "")) == 2,
+    "golangci-lint autocmd was lost after first save: " .. log2)
   vim.cmd("bwipeout!")
 end)
 vim.env.PATH = original_path
@@ -209,6 +219,48 @@ print("DOWNLOAD_CLEANUP_OK")]]
   local argv = vim.fn.filereadable(argv_log) == 1 and vim.fn.readfile(argv_log) or {}
   expect(vim.list_contains(argv, "--fail"), "curl argv lacks --fail: " .. vim.inspect(argv))
   expect(vim.list_contains(argv, "-L") and vim.list_contains(argv, "-o"), "curl download argv changed unexpectedly")
+end)
+
+check("R10: concurrent first startup shares Fennel bootstrap", function()
+  local fennel_src = vim.fn.stdpath("data") .. "/fennel-1.6.1.lua"
+  expect(vim.fn.filereadable(fennel_src) == 1, "parent Fennel source is missing: " .. fennel_src)
+  write_executable(fakebin .. "/curl", {
+    "#!/bin/sh",
+    "out=",
+    "while [ \"$#\" -gt 0 ]; do",
+    "  if [ \"$1\" = -o ]; then shift; out=\"$1\"; fi",
+    "  shift",
+    "done",
+    "sleep 0.3",
+    "cp \"$CONFIG_SPEC_FENNEL_SRC\" \"$out\"",
+  })
+  local root = fixture .. "/bootstrap-race"
+  vim.fn.mkdir(root .. "/config/nvim/fnl", "p")
+  vim.fn.writefile({ "(print \"BOOTSTRAP_OK\")" }, root .. "/config/nvim/fnl/init.fnl")
+  local env = vim.fn.environ()
+  env.NVIM_APPNAME = nil
+  env.NVIM_NO_LSP = "1"
+  env.PATH = fakebin .. ":" .. original_path
+  env.XDG_CONFIG_HOME = root .. "/config"
+  env.XDG_DATA_HOME = root .. "/data"
+  env.XDG_STATE_HOME = root .. "/state"
+  env.XDG_CACHE_HOME = root .. "/cache"
+  env.CONFIG_SPEC_FENNEL_SRC = fennel_src
+  local cmd = { vim.v.progpath, "--headless", "-u", vim.fn.stdpath("config") .. "/init.lua", "-c", "qa!" }
+  local first = vim.system(cmd, { env = env, text = true, timeout = 30000 })
+  local second = vim.system(cmd, { env = env, text = true, timeout = 30000 })
+  local r1, r2 = first:wait(), second:wait()
+  expect(r1.code == 0 and r2.code == 0, "concurrent bootstrap failed: " .. vim.inspect({ r1, r2 }))
+  expect((r1.stdout .. r1.stderr):find("BOOTSTRAP_OK", 1, true) ~= nil
+    and (r2.stdout .. r2.stderr):find("BOOTSTRAP_OK", 1, true) ~= nil,
+    "concurrent bootstrap did not load config: " .. vim.inspect({ r1, r2 }))
+  expect(vim.fn.filereadable(root .. "/data/nvim/fennel-1.6.1.lua") == 1,
+    "concurrent bootstrap did not publish Fennel")
+  local cache = root .. "/cache/nvim"
+  for _, name in ipairs(vim.fn.readdir(cache)) do
+    expect(name:match("^fennel%-1%.6%.1%.lua%..*%.tmp$") == nil,
+      "concurrent bootstrap left a temporary Fennel file: " .. name)
+  end
 end)
 
 check("R13: LspToggle reports failure without claiming success when LSP cannot start", function()
@@ -358,6 +410,76 @@ check("R13: global stop and resume cover every loaded matching buffer", function
   package.loaded["plugins.core"] = actual_core
   vim.g.lsp_disabled = original_disabled
   expect(reloaded, tostring(reload_err))
+end)
+
+check("R13: LspToggle can stop before LSP configs load", function()
+  local actual_utils = package.loaded.utils
+  local actual_core = package.loaded["plugins.core"]
+  local original_disabled = vim.g.lsp_disabled
+  local original_get_clients = vim.lsp.get_clients
+  local original_notify = vim.notify
+  local notices, stopped = {}, 0
+  local ok, err = pcall(function()
+    expect(vim.fn.exists("#nvim.lsp.enable#FileType") == 0,
+      "early LspToggle test requires no enabled LSP config autocmd")
+    package.loaded.utils = vim.tbl_extend("force", {}, actual_utils, { ["lsp-enabled"] = true })
+    package.loaded["plugins.core"] = nil
+    require("plugins.core")
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    vim.lsp.get_clients = function()
+      return { { stop = function() stopped = stopped + 1 end } }
+    end
+    vim.g.lsp_disabled = nil
+    vim.cmd("LspToggle")
+    expect(vim.g.lsp_disabled == true, "early stop did not set disabled: " .. vim.inspect(vim.g.lsp_disabled))
+    expect(stopped == 1, "early stop did not stop clients: " .. tostring(stopped))
+    expect(#notices == 1 and notices[1].level == vim.log.levels.WARN,
+      "early stop notice mismatch: " .. vim.inspect(notices))
+    expect(notices[1].message:find("已停止", 1, true) ~= nil,
+      "early stop did not report stopped: " .. notices[1].message)
+  end)
+  vim.lsp.get_clients = original_get_clients
+  vim.notify = original_notify
+  vim.g.lsp_disabled = original_disabled
+  package.loaded.utils = actual_utils
+  package.loaded["plugins.core"] = nil
+  local reloaded, reload_err = pcall(require, "plugins.core")
+  package.loaded["plugins.core"] = actual_core
+  if not ok then error(err, 0) end
+  expect(reloaded, tostring(reload_err))
+end)
+
+check("basic autocmds survive repeated events", function()
+  local restore_file = fixture .. "/restore-cursor.txt"
+  vim.fn.writefile({ "one", "two", "three", "four" }, restore_file)
+  vim.cmd("edit! " .. vim.fn.fnameescape(restore_file))
+  local buf = vim.api.nvim_get_current_buf()
+  expect(vim.api.nvim_buf_set_mark(buf, '"', 3, 0, {}), "could not set cursor mark")
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = buf })
+  expect(vim.api.nvim_win_get_cursor(0)[1] == 3, "first cursor restore failed")
+  expect(#vim.api.nvim_get_autocmds({ event = "BufReadPost", group = "RestoreCursor" }) >= 1,
+    "RestoreCursor autocmd was removed after first fire")
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = buf })
+  expect(vim.api.nvim_win_get_cursor(0)[1] == 3, "second cursor restore failed")
+  vim.cmd("bwipeout!")
+
+  local first = fixture .. "/newdir-one/a.txt"
+  local second = fixture .. "/newdir-two/b.txt"
+  vim.cmd("edit! " .. vim.fn.fnameescape(first))
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "one" })
+  vim.cmd.write()
+  expect(vim.fn.filereadable(first) == 1, "first auto_create_dir write failed")
+  expect(#vim.api.nvim_get_autocmds({ event = "BufWritePre", group = "auto_create_dir" }) >= 1,
+    "auto_create_dir autocmd was removed after first fire")
+  vim.cmd("edit! " .. vim.fn.fnameescape(second))
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "two" })
+  vim.cmd.write()
+  expect(vim.fn.filereadable(second) == 1, "second auto_create_dir write failed")
+  vim.cmd("bwipeout!")
 end)
 
 check("R13: reload test restores the real LspToggle command", function()

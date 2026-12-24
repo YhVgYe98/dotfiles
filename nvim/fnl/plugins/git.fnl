@@ -148,10 +148,19 @@
   (let [git-dir (git-dir-at repo)]
     (if (or (not git-dir) (= git-dir ""))
         (notify "Failed to resolve the Git directory")
-        (let [origin (vim.api.nvim_get_current_tabpage)]
+        (let [origin (vim.api.nvim_get_current_tabpage)
+              ;; Flog derives its workdir from the parent of b:git_dir. For
+              ;; separate-git-dir/submodule/worktree repositories the real
+              ;; gitdir is outside the worktree, so point at <repo>/.git (a
+              ;; gitfile or directory); git and Flog both resolve it.
+              dot-git (.. repo "/.git")
+              buffer-git-dir (if (or (= (vim.fn.filereadable dot-git) 1)
+                                     (= (vim.fn.isdirectory dot-git) 1))
+                                  dot-git
+                                  git-dir)]
           (vim.cmd.tabnew)
           (let [blank (vim.api.nvim_get_current_win)]
-            (tset vim.b :git_dir git-dir)
+            (tset vim.b :git_dir buffer-git-dir)
             (let [(ok err) (pcall #(vim.cmd command))]
               (if (not ok)
                   (do

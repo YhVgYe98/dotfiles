@@ -39,6 +39,31 @@ local function literal_expand(path)
   return expanded
 end
 
+--- 展开用户配置路径中的环境变量与 ~user(仅用于 scan_dirs/capture_file 配置边界)。
+--- 已解析的源文件名/移动目标必须继续走字面 canonical_path,不能调用此函数。
+--- @param path string
+--- @return string
+function M.expand_config_path(path)
+  if type(path) ~= "string" or path == "" then return path end
+  local function env_value(name)
+    local value = vim.env[name]
+    if type(value) == "string" then return value end
+    return nil
+  end
+  local expanded = path:gsub("%${([%w_]+)}", function(name)
+    return env_value(name) or ("${" .. name .. "}")
+  end)
+  expanded = expanded:gsub("%$([%a_][%w_]*)", function(name)
+    return env_value(name) or ("$" .. name)
+  end)
+  -- 仅对 ~ / ~user 形式调用 vim.fn.expand,避免把配置里的字面 %/# 当作 Ex 文件名展开。
+  if expanded == "~" or expanded:sub(1, 2) == "~/" or expanded:match("^~[^/]+/") then
+    local ok, v = pcall(vim.fn.expand, expanded)
+    if ok and type(v) == "string" and v ~= "" then expanded = v end
+  end
+  return expanded
+end
+
 function M.canonical_path(path)
   if type(path) ~= "string" or path == "" then return path end
   local expanded = literal_expand(path)
@@ -78,7 +103,7 @@ local RG_PATTERN = "^#+\\s\\[.\\](\\[.*\\])+\\s"
 function M.scan(dirs, cb)
   local expanded = {}
   for _, d in ipairs(dirs) do
-    table.insert(expanded, M.canonical_path(d))
+    table.insert(expanded, M.canonical_path(M.expand_config_path(d)))
   end
 
   local args = { "rg", "-n", "--with-filename", "--null", "--color=never", "-t", "markdown", "-e", RG_PATTERN }
@@ -87,12 +112,11 @@ function M.scan(dirs, cb)
   end
 
   local stdout_carry = ""
+  local pending_path = nil
   local stderr = {}
   local result = {}
 
-  local function consume_line(line)
-    local file, lnum = line:match("^(.-)%z(%d+):")
-    lnum = tonumber(lnum)
+  local function record_match(file, lnum)
     if file and lnum then
       file = M.canonical_path(file)
       result[file] = result[file] or {}
@@ -103,13 +127,27 @@ function M.scan(dirs, cb)
   local function consume_stdout(data, flush)
     stdout_carry = stdout_carry .. (data or "")
     while true do
-      local newline = stdout_carry:find("\n", 1, true)
-      if not newline then break end
-      consume_line(stdout_carry:sub(1, newline - 1))
-      stdout_carry = stdout_carry:sub(newline + 1)
+      if pending_path == nil then
+        -- rg --null 输出格式: <path>\0<lnum>:<line>\n。filename 本身可含换行,
+        -- 因此必须先按 NUL 取路径,再按换行取 lnum:line,不能先按换行切分。
+        local nul = stdout_carry:find("\0", 1, true)
+        if not nul then break end
+        pending_path = stdout_carry:sub(1, nul - 1)
+        stdout_carry = stdout_carry:sub(nul + 1)
+      else
+        local newline = stdout_carry:find("\n", 1, true)
+        if not newline then break end
+        local record = stdout_carry:sub(1, newline - 1)
+        stdout_carry = stdout_carry:sub(newline + 1)
+        record_match(pending_path, tonumber(record:match("^(%d+):")))
+        pending_path = nil
+      end
     end
-    if flush and stdout_carry ~= "" then
-      consume_line(stdout_carry)
+    if flush then
+      if pending_path ~= nil and stdout_carry ~= "" then
+        record_match(pending_path, tonumber(stdout_carry:match("^(%d+):")))
+      end
+      pending_path = nil
       stdout_carry = ""
     end
   end

@@ -2233,6 +2233,73 @@ check('commit overview escapes newline filenames without splitting rows', guard(
   use_source()
 end))
 
+check('revision diffs refuse colon-prefixed filenames instead of opening worktree content', guard(function()
+  local colon_repo = vim.fn.tempname()
+  vim.fn.mkdir(colon_repo, 'p')
+  local function gitrun(...)
+    local res = vim.system({ 'git', '-C', colon_repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ... },
+      { text = true }):wait()
+    expect(res.code == 0, 'git failed: ' .. tostring(res.stderr or res.stdout))
+    return vim.trim(res.stdout or '')
+  end
+  gitrun('init', '-q')
+  local weird = 'ab:c.lua'
+  vim.fn.writefile({ 'return 1' }, colon_repo .. '/' .. weird)
+  gitrun('add', '--', weird)
+  gitrun('commit', '-qm', 'base commit')
+  vim.fn.writefile({ 'return 2' }, colon_repo .. '/' .. weird)
+  gitrun('add', '--', weird)
+  gitrun('commit', '-qm', 'colon filename commit')
+  local graph = open_graph(colon_repo)
+  local overview = open_commit_overview(graph, 'colon filename commit', '<CR>')
+  local row = row_for_file(overview, weird)
+  vim.api.nvim_win_set_cursor(overview.win, { row, 0 })
+  local tabs_before_open = #vim.api.nvim_list_tabpages()
+  local open_notices = capture_notices(function() press('<CR>') end)
+  expect(#open_notices == 1, 'colon filename diff open emitted unexpected notices: ' .. vim.inspect(open_notices))
+  expect(open_notices[1].message:find('colon', 1, true) ~= nil,
+    'colon filename diff failure was not explained: ' .. open_notices[1].message)
+  expect(#vim.api.nvim_list_tabpages() == tabs_before_open,
+    'colon filename diff open changed the tab count')
+  expect(vim.api.nvim_get_current_buf() ~= vim.fn.bufnr(colon_repo .. '/' .. weird),
+    'colon filename diff opened the worktree file')
+  close_overview_with_q(overview, graph)
+  close_graph(graph.origin)
+  vim.fn.delete(colon_repo, 'rf')
+  use_source()
+end))
+
+check('gl opens commits for a repository with a separate git directory', guard(function()
+  local base = vim.fn.tempname()
+  local work = base .. '/work'
+  local sgit = base .. '/sgit'
+  vim.fn.mkdir(work, 'p')
+  local function gitrun(...)
+    local res = vim.system({ 'git', '-C', work, '-c', 'user.name=t', '-c', 'user.email=t@t', ... },
+      { text = true }):wait()
+    expect(res.code == 0, 'git failed: ' .. tostring(res.stderr or res.stdout))
+    return vim.trim(res.stdout or '')
+  end
+  local init = vim.system({ 'git', 'init', '-q', '--separate-git-dir=' .. sgit, work }, { text = true }):wait()
+  expect(init.code == 0, 'separate git init failed: ' .. tostring(init.stderr or init.stdout))
+  vim.fn.writefile({ 'return 1' }, work .. '/f.lua')
+  gitrun('add', '.')
+  gitrun('commit', '-qm', 'separate git commit')
+  use_source()
+  vim.cmd('edit! ' .. vim.fn.fnameescape(work .. '/f.lua'))
+  local origin, tabs = vim.api.nvim_get_current_tabpage(), #vim.api.nvim_list_tabpages()
+  press('<Space>gl')
+  wait_graph()
+  expect(#vim.api.nvim_list_tabpages() == tabs + 1, 'separate git gl did not open a graph tab')
+  expect(graph_workdir() == vim.uv.fs_realpath(work),
+    'separate git graph workdir mismatch: ' .. tostring(graph_workdir()))
+  expect(graph_text():find('separate git commit', 1, true) ~= nil,
+    'separate git graph misses commit: ' .. graph_text())
+  close_graph(origin)
+  vim.fn.delete(base, 'rf')
+  use_source()
+end))
+
 check('closing one diff tab keeps another diff tab state and close mappings', guard(function()
   use_source()
   local origin = vim.api.nvim_get_current_tabpage()

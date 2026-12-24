@@ -389,7 +389,11 @@
 
 (lambda check-diff-path [path]
   (when (or (path:find "\n" 1 true) (path:find "\r" 1 true))
-    (error "Cannot open diff for a filename containing a newline")))
+    (error "Cannot open diff for a filename containing a newline"))
+  ;; Fugitive parses `<rev>:<path>` and leading `ab:` in a path as a URL-like
+  ;; revision; refuse instead of silently showing the worktree file.
+  (when (path:match "^[^/]*:")
+    (error "Cannot open revision diff for a filename whose first path component contains a colon")))
 
 (fn place-side [win side]
   (if (or (not side) side.empty)

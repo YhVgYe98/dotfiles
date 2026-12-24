@@ -72,10 +72,21 @@ end
 -- 找已加载的 nvim buffer(按规范化真实路径比较,别名/符号链接不能绕过)
 local function find_loaded_buf(path)
   local target = scan.canonical_path(path)
+  local target_stat = vim.uv.fs_stat(target)
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(b) then
       local name = vim.api.nvim_buf_get_name(b)
-      if name ~= "" and scan.canonical_path(name) == target then return b end
+      if name ~= "" then
+        local buf_path = scan.canonical_path(name)
+        if buf_path == target then return b end
+        -- 硬链接别名:路径不同但 dev:ino 相同,也必须视为同一个已加载文件。
+        if target_stat and target_stat.dev and target_stat.ino then
+          local buf_stat = vim.uv.fs_stat(buf_path)
+          if buf_stat and buf_stat.dev == target_stat.dev and buf_stat.ino == target_stat.ino then
+            return b
+          end
+        end
+      end
     end
   end
   return nil

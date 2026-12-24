@@ -661,6 +661,18 @@ check('remote request hook opens a workspace only under the nvim-remote appname'
     vim.wait(100)
     expect(#opened == 1, 'partial request opened a workspace')
     expect(vim.uv.fs_lstat(remote_request) == nil, 'partial request was not consumed')
+    local notices_before = #notices
+    write_request(remote_request, { name = 'expired', path = '/tmp/expired', host = 'server' })
+    local old = os.time() - 3600
+    expect(vim.uv.fs_utime(remote_request, old, old), 'could not age request')
+    trigger_ui_enter()
+    vim.wait(100)
+    expect(#opened == 1, 'expired request opened a workspace')
+    expect(vim.uv.fs_lstat(remote_request) == nil, 'expired request was not consumed')
+    expect(#notices == notices_before + 1 and notices[#notices].level == vim.log.levels.WARN,
+      'expired request did not WARN: ' .. vim.inspect(notices))
+    expect(notices[#notices].message:find('expired', 1, true) ~= nil,
+      'expired request warning unclear: ' .. notices[#notices].message)
   end, debug.traceback)
   vim.env.NVIM_APPNAME = original_appname
   local restore_ok, restore_err = xpcall(function() configure_workspaces() end, debug.traceback)
@@ -1027,6 +1039,34 @@ check('remote request write command rejects pending requests and symlinked data 
   expect(second.code == 2, 'pending request write was not rejected: ' .. vim.inspect(second))
   expect(vim.fn.readfile(req)[1] == payload1, 'pending request was overwritten')
 
+  local old = os.time() - 3600
+  expect(vim.uv.fs_utime(req, old, old), 'could not age pending request')
+  local stale = run_write(xdg, payload2)
+  expect(stale.code == 0, 'stale request was not replaced: ' .. vim.inspect(stale))
+  expect(vim.fn.readfile(req)[1] == payload2, 'stale request replacement payload mismatch')
+
+  local xdg_link, victim_dir, victim_file = tmpdir(), tmpdir(), tmpdir() .. '/victim'
+  vim.fn.mkdir(xdg_link .. '/nvim-remote', 'p')
+  vim.fn.writefile({ 'VICTIM' }, victim_file)
+  expect(vim.uv.fs_symlink(victim_dir, xdg_link .. '/nvim-remote/.workspace-request'),
+    'could not create request symlink to directory')
+  local linked_dir = run_write(xdg_link, payload1)
+  expect(linked_dir.code == 1, 'symlink-to-directory request was not rejected as an error: ' .. vim.inspect(linked_dir))
+  expect((linked_dir.stderr or ''):find('symlink', 1, true) ~= nil,
+    'symlink request error was not explained: ' .. vim.inspect(linked_dir))
+  expect(vim.uv.fs_lstat(xdg_link .. '/nvim-remote/.workspace-request').type == 'link',
+    'request symlink was replaced')
+  expect(#vim.fn.readdir(victim_dir) == 0, 'request payload was linked into symlink target directory')
+  vim.uv.fs_unlink(xdg_link .. '/nvim-remote/.workspace-request')
+  expect(vim.uv.fs_symlink(victim_file, xdg_link .. '/nvim-remote/.workspace-request'),
+    'could not create request symlink to file')
+  local linked_file = run_write(xdg_link, payload1)
+  expect(linked_file.code == 1, 'symlink-to-file request was not rejected as an error: ' .. vim.inspect(linked_file))
+  expect(vim.fn.readfile(victim_file)[1] == 'VICTIM', 'request symlink target file was modified')
+  vim.fn.delete(xdg_link, 'rf')
+  vim.fn.delete(victim_dir, 'rf')
+  vim.fn.delete(vim.fn.fnamemodify(victim_file, ':h'), 'rf')
+
   local xdg2, victim = tmpdir(), tmpdir()
   expect(vim.uv.fs_chmod(victim, 493), 'could not chmod victim directory')
   expect(vim.uv.fs_symlink(victim, xdg2 .. '/nvim-remote'), 'could not create data-dir symlink')
@@ -1106,6 +1146,53 @@ check('workspace registration and rename reject newline paths and names', functi
     if item.name == 'newline-safe' then found_safe = true end
   end
   expect(found_safe, 'existing safe workspace was lost after rejected newline registration')
+end)
+
+check('all workspace registration entry points reject newline paths and names', function()
+  local notices = {}
+  local original_notify = vim.notify
+  local safe = tmpdir()
+  local bad_path = tmpdir() .. '/bad\npath'
+  vim.fn.mkdir(bad_path, 'p')
+  local parent = tmpdir()
+  vim.fn.mkdir(parent .. '/child\nname', 'p')
+  local rel_parent = tmpdir() .. '/cwd\nnewline'
+  vim.fn.mkdir(rel_parent .. '/sub', 'p')
+  local sync_parent = tmpdir()
+  vim.fn.mkdir(sync_parent .. '/good', 'p')
+  table.insert(oil_roots, safe)
+  table.insert(oil_roots, bad_path)
+  table.insert(oil_roots, parent)
+  table.insert(oil_roots, rel_parent)
+  table.insert(oil_roots, sync_parent)
+  local original_cwd = vim.fn.getcwd()
+  vim.notify = function(message, level)
+    table.insert(notices, { message = tostring(message), level = level })
+  end
+  local ok, err = xpcall(function()
+    workspaces.add_swap('r3-safe', bad_path)
+    workspaces.add_swap(bad_path, 'r3-safe')
+    workspaces.add_swap('bad\nname', safe)
+    workspaces.add_dir(parent)
+    vim.fn.chdir(rel_parent)
+    workspaces.add()
+    workspaces.add('sub')
+    vim.fn.chdir(original_cwd)
+    workspaces.add_dir(sync_parent)
+    vim.fn.mkdir(sync_parent .. '/bad\nchild', 'p')
+    workspaces.sync_dirs()
+  end, debug.traceback)
+  pcall(vim.fn.chdir, original_cwd)
+  vim.notify = original_notify
+  if not ok then error(err, 0) end
+  expect(#notices >= 7, 'not all newline entry points warned: ' .. vim.inspect(notices))
+  local safe_registered = false
+  for _, item in ipairs(workspaces.get()) do
+    expect(not item.name:find('\n', 1, true) and not item.path:find('\n', 1, true),
+      'newline workspace reached registry: ' .. vim.inspect(item))
+    if item.name == 'r3-safe' then safe_registered = true end
+  end
+  expect(not safe_registered, 'rejected add_swap registered a workspace')
 end)
 
 for _, dir in ipairs({ fixture, sub_source, root_a, root_b }) do vim.fn.delete(dir, 'rf') end

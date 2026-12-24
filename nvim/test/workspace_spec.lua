@@ -54,10 +54,36 @@ end
 clear_workspace_records()
 
 vim.api.nvim_exec_autocmds('User', { pattern = 'VeryLazy' })
-local workspace = require('workspace')
 local workspaces = require('workspaces')
 local snacks = require('snacks.picker')
 local oil = require('oil')
+
+local function map_callback(lhs)
+  local map = vim.fn.maparg(lhs, 'n', false, true)
+  expect(type(map.callback) == 'function', lhs .. ' does not have a callback mapping')
+  return map.callback
+end
+
+local function spec_key_callback(pkg, lhs)
+  for _, spec in ipairs(require(pkg)) do
+    for _, key in ipairs(spec.keys or {}) do
+      if key[1] == lhs then return key[2] end
+    end
+  end
+  error('missing ' .. pkg .. ' keymap callback for ' .. lhs)
+end
+
+local workspaces_plugin = (function()
+  for _, spec in ipairs(require('plugins.workspace')) do
+    if spec[1] == 'natecraddock/workspaces.nvim' then return spec end
+  end
+  error('workspaces.nvim plugin spec is missing')
+end)()
+
+local function configure_workspaces()
+  expect(type(workspaces_plugin.config) == 'function', 'workspaces.nvim config callback is missing')
+  workspaces_plugin.config()
+end
 
 local default_remote_hosts = vim.g.workspace_remote_hosts
 expect(vim.deep_equal(default_remote_hosts, { 'server' }),
@@ -114,7 +140,7 @@ check('workspace setup uses isolated MRU and tab-local directories', function()
     captured = opts
     return original(opts)
   end
-  workspace.setup()
+  configure_workspaces()
   workspaces.setup = original
   expect(captured.path == vim.fn.stdpath('data') .. '/workspaces', 'unexpected workspaces path')
   expect(captured.cd_type == 'tab', 'cd_type must be tab')
@@ -183,7 +209,7 @@ check('Oil registration preserves cwd, tab, workspace and Git context', function
   local open_calls = 0
   local ok, err = xpcall(function()
     workspaces.open = function() open_calls = open_calls + 1 end
-    with_oil_buffer(oil_root, function() workspace['add-oil-dir']() end)
+    with_oil_buffer(oil_root, function() map_callback(' W')() end)
     expect(#workspaces.get() == before + 1, 'context test did not register the Oil directory')
     expect(open_calls == 0, 'Oil registration automatically opened a workspace')
     expect(vim.api.nvim_get_current_tabpage() == origin_tab, 'Oil registration changed the current tab')
@@ -216,7 +242,7 @@ check('non-Oil buffers warn without calling Oil or registering cwd', function()
       vim.notify = function(message, level)
         table.insert(notices, { message = tostring(message), level = level })
       end
-      workspace['add-oil-dir']()
+      map_callback(' W')()
       expect(get_calls == 0, 'non-Oil buffer called oil.get_current_dir')
       expect(add_calls == 0, 'non-Oil buffer called workspaces.add')
       expect(vim.deep_equal(workspaces.get(), before), 'non-Oil buffer changed registrations')
@@ -253,9 +279,9 @@ check('nil or empty Oil paths warn without registration or cwd fallback', functi
         table.insert(notices, { message = tostring(message), level = level })
       end
       returned_path = nil
-      workspace['add-oil-dir']()
+      map_callback(' W')()
       returned_path = ''
-      workspace['add-oil-dir']()
+      map_callback(' W')()
       expect(get_calls == 2, 'Oil path branches did not call the Oil API twice')
       expect(add_calls == 0, 'nil or empty Oil path called workspaces.add')
       expect(vim.deep_equal(workspaces.get(), before), 'nil or empty Oil path changed registrations')
@@ -322,13 +348,13 @@ check('files and grep preserve zero-argument behavior without a workspace', func
   snacks.files = function(...) calls.files = { n = select('#', ...), ... } end
   snacks.grep = function(...) calls.grep = { n = select('#', ...), ... } end
   vim.t.workspace_root = root_a
-  workspace.files()
-  workspace.grep()
+  map_callback(' ff')()
+  map_callback(' fg')()
   expect(calls.files.n == 1 and calls.files[1].cwd == root_a, 'files did not receive workspace cwd')
   expect(calls.grep.n == 1 and calls.grep[1].cwd == root_a, 'grep did not receive workspace cwd')
   vim.t.workspace_root = nil
-  workspace.files()
-  workspace.grep()
+  map_callback(' ff')()
+  map_callback(' fg')()
   expect(calls.files.n == 0 and calls.grep.n == 0, 'workspace-free picker received an argument')
   snacks.files, snacks.grep = original_files, original_grep
 end)
@@ -357,8 +383,8 @@ check('workspace picker refreshes entries and opens with confirm or C-y', functi
     table.insert(opened, { name = name, tab = vim.api.nvim_get_current_tabpage() })
     return result
   end
-  workspace['pick-workspaces']()
-  workspace['pick-workspaces']()
+  map_callback(' fw')()
+  map_callback(' fw')()
   expect(get_count == 2, 'picker did not reload workspaces on each open')
   expect(#opts.items == 1 and opts.items[1].name == 'root-a' and opts.items[1].path == root_a, 'picker item mismatch')
   expect(opts.confirm.desc == 'Open Workspace', 'confirm action desc mismatch')
@@ -394,7 +420,7 @@ check('remote workspaces merge into the workspace picker with host labels', func
     stub_ssh(function() return { code = 0, stdout = remote_data, stderr = '' } end, function(calls)
       workspaces.get = function() return { { name = 'root-a', path = root_a } } end
       snacks.pick = function(o) opts = o end
-      workspace['pick-workspaces']()
+      map_callback(' fw')()
       expect(#calls == 1, 'expected one remote query, got ' .. #calls)
       local argv = calls[1].args
       expect(argv[1] == 'ssh', 'remote query must invoke ssh: ' .. tostring(argv[1]))
@@ -451,7 +477,7 @@ check('failed or timed-out remote queries warn and keep local picker items', fun
       vim.notify = function(message, level)
         table.insert(notices, { message = tostring(message), level = level })
       end
-      workspace['pick-workspaces']()
+      map_callback(' fw')()
       expect(#calls == 2, 'expected one query per host, got ' .. #calls)
       expect(#opts.items == 1 and opts.items[1].name == 'root-a' and not opts.items[1].remote,
         'local items changed after remote failures')
@@ -496,7 +522,7 @@ check('remote picker confirm and C-y write the request before ssh connect', func
       write_call = call
       return { code = 0, stdout = '', stderr = '' }
     end, function()
-      workspace['pick-workspaces']()
+      map_callback(' fw')()
       local picker = { close = function() closed = true end }
       opts.confirm.action(picker, remote_item)
       expect(vim.wait(2000, function() return #events >= 2 end, 10), 'remote confirm did not write and connect')
@@ -545,7 +571,7 @@ check('remote request write failure reports ERROR and skips connect', function()
     stub_ssh(function()
       return { code = 255, stdout = '', stderr = 'mkdir: cannot create directory: Permission denied\n' }
     end, function()
-      workspace['pick-workspaces']()
+      map_callback(' fw')()
       opts.confirm.action({ close = function() end }, remote_item)
       expect(vim.wait(2000, function() return #notices >= 1 end, 10), 'write failure did not notify')
       vim.wait(100)
@@ -567,42 +593,52 @@ check('remote request hook opens a workspace only under the nvim-remote appname'
   local original_appname = vim.env.NVIM_APPNAME
   local original_open, original_notify = workspaces.open, vim.notify
   local opened, notices = {}, {}
+  local local_data = vim.env.XDG_DATA_HOME .. '/nvim'
   local remote_data = vim.env.XDG_DATA_HOME .. '/nvim-remote'
-  local request_path = remote_data .. '/.workspace-request'
+  local local_request = local_data .. '/.workspace-request'
+  local remote_request = remote_data .. '/.workspace-request'
+  local function write_request(path, request)
+    vim.fn.mkdir(vim.fn.fnamemodify(path, ':h'), 'p')
+    vim.fn.writefile({ vim.json.encode(request) }, path)
+  end
+  local function trigger_ui_enter()
+    vim.api.nvim_exec_autocmds('UIEnter', { group = 'workspace-remote-request' })
+  end
   local ok, err = xpcall(function()
-    vim.fn.mkdir(remote_data, 'p')
-    local function write_request(request)
-      vim.fn.writefile({ vim.json.encode(request) }, request_path)
-    end
     workspaces.open = function(name) table.insert(opened, name) end
     vim.notify = function(message, level)
       table.insert(notices, { message = tostring(message), level = level })
     end
-    write_request({ name = 'phobosX', path = '/home/zhengye.yang/phobosX', host = 'server' })
     vim.env.NVIM_APPNAME = nil
-    workspace['maybe-open-remote-request']()
+    configure_workspaces()
+    write_request(local_request, { name = 'local-should-not-open', path = '/tmp/local', host = 'server' })
+    trigger_ui_enter()
     vim.wait(100)
     expect(#opened == 0, 'hook opened a workspace outside nvim-remote appname')
-    expect(vim.uv.fs_stat(request_path) ~= nil, 'hook consumed the request outside nvim-remote appname')
+    expect(vim.uv.fs_stat(local_request) ~= nil, 'hook consumed the request outside nvim-remote appname')
+    vim.fn.delete(local_request)
     vim.env.NVIM_APPNAME = 'nvim-remote'
     expect(vim.fn.stdpath('data') == remote_data,
       'isolated remote data dir mismatch: ' .. vim.fn.stdpath('data'))
-    workspace['maybe-open-remote-request']()
+    configure_workspaces()
+    vim.wait(100)
+    write_request(remote_request, { name = 'phobosX', path = '/home/zhengye.yang/phobosX', host = 'server' })
+    trigger_ui_enter()
     expect(vim.wait(1000, function() return #opened == 1 end, 10), 'hook did not open the pending workspace')
     expect(opened[1] == 'phobosX', 'hook opened the wrong workspace: ' .. tostring(opened[1]))
-    expect(vim.uv.fs_stat(request_path) == nil, 'hook did not delete the consumed request')
-    workspace['maybe-open-remote-request']()
+    expect(vim.uv.fs_stat(remote_request) == nil, 'hook did not delete the consumed request')
+    trigger_ui_enter()
     vim.wait(100)
     expect(#opened == 1, 'hook opened the workspace more than once')
-    vim.fn.writefile({ '{not json' }, request_path)
-    workspace['maybe-open-remote-request']()
+    vim.fn.writefile({ '{not json' }, remote_request)
+    trigger_ui_enter()
     vim.wait(100)
     expect(#opened == 1, 'invalid request opened a workspace')
     expect(#notices == 1 and notices[1].level == vim.log.levels.WARN, 'invalid request did not WARN')
-    expect(vim.uv.fs_stat(request_path) == nil, 'invalid request was not consumed')
+    expect(vim.uv.fs_stat(remote_request) == nil, 'invalid request was not consumed')
     workspaces.open = function() error('open exploded') end
-    write_request({ name = 'broken', path = '/home/zhengye.yang/broken', host = 'server' })
-    workspace['maybe-open-remote-request']()
+    write_request(remote_request, { name = 'broken', path = '/home/zhengye.yang/broken', host = 'server' })
+    trigger_ui_enter()
     expect(vim.wait(1000, function() return #notices == 2 end, 10), 'hook open failure did not notify')
     expect(notices[2].level == vim.log.levels.ERROR, 'hook open failure level mismatch')
     expect(notices[2].message:find('failed to open remote workspace', 1, true)
@@ -610,21 +646,23 @@ check('remote request hook opens a workspace only under the nvim-remote appname'
       'unexpected hook open failure message: ' .. notices[2].message)
   end, debug.traceback)
   vim.env.NVIM_APPNAME = original_appname
+  local restore_ok, restore_err = xpcall(function() configure_workspaces() end, debug.traceback)
   workspaces.open, vim.notify = original_open, original_notify
   if not ok then error(err, 0) end
+  if not restore_ok then error(restore_err, 0) end
 end)
 
 check('remote appname setup registers a persistent UIEnter hook, local appname does not', function()
   local original_appname = vim.env.NVIM_APPNAME
   local ok, err = xpcall(function()
     vim.env.NVIM_APPNAME = 'nvim-remote'
-    workspace.setup()
+    configure_workspaces()
     local remote_hooks = vim.api.nvim_get_autocmds({ event = 'UIEnter', group = 'workspace-remote-request' })
     expect(#remote_hooks == 1, 'expected one remote UIEnter hook, got ' .. #remote_hooks)
     expect(type(remote_hooks[1].callback) == 'function', 'remote UIEnter hook has no callback')
   end, debug.traceback)
   vim.env.NVIM_APPNAME = original_appname
-  local restore_ok, restore_err = xpcall(function() workspace.setup() end, debug.traceback)
+  local restore_ok, restore_err = xpcall(function() configure_workspaces() end, debug.traceback)
   if not ok then error(err, 0) end
   if not restore_ok then error(restore_err, 0) end
   local local_hooks = vim.api.nvim_get_autocmds({ event = 'UIEnter', group = 'workspace-remote-request' })
@@ -650,7 +688,7 @@ print('REMOTE_LSP_DISABLED')]], fennel, fnl .. '/?.fnl;' .. fnl .. '/?/init.fnl'
 end)
 
 check('workspace picker uses native directory previews without errors', function()
-  local picker = workspace['pick-workspaces']()
+  local picker = map_callback(' fw')()
   expect(type(picker) == 'table' and picker.preview,
     'real workspace picker did not open: ' .. type(picker) .. '/' .. tostring(type(picker) == 'table' and picker.preview))
   expect(vim.wait(3000, function() return picker:current() ~= nil end, 20), 'picker entry did not load')
@@ -694,7 +732,7 @@ check('stale workspace rollback handles real plugin failure return and invalid d
   local cwd = vim.fn.getcwd()
   for i = 1, 2 do
     if i == 2 then phantom_path = phantom_path .. '/missing-workspace-directory' end
-    workspace['pick-workspaces']()
+    map_callback(' fw')()
     opts.actions.open_workspace_tab({ close = function() end }, opts.items[1])
     expect(vim.wait(2000, function() return failure_count() == i end, 20), 'missing open failure notice ' .. i)
   end
@@ -733,25 +771,51 @@ check('repository discovery handles root, nested, worktree, submodule and bare r
   expect(vim.uv.fs_lstat(submodule .. '/.git').type == 'file', 'submodule .git file not built')
   vim.t.workspace_root = fixture
   vim.t.workspace_repos = nil
-  local repos = workspace.repos()
-  local expected = { fixture, app, nested, linked, submodule }
-  expect(#repos == #expected, 'expected ' .. #expected .. ' repos, got ' .. #repos .. ': ' .. vim.inspect(repos))
-  local seen = {}
-  for _, repo in ipairs(repos) do
-    expect(not seen[repo], 'duplicate repository ' .. repo)
-    seen[repo] = true
-    local top = vim.uv.fs_realpath(git(repo, 'rev-parse', '--show-toplevel'))
-    expect(repo == top, 'non-normalized repository ' .. repo .. ' != ' .. top)
-  end
-  for _, repo in ipairs(expected) do expect(seen[repo], 'missing repository ' .. repo) end
-  expect(not seen[fixture .. '/bare.git'], 'bare repository was included')
-  expect(repos[1] == fixture, 'workspace root is not first')
-  local items = workspace['repo-items']()
-  expect(items[1].text == '.', 'root label must be a dot')
-  expect(items[1].file == fixture, 'repository item has no native directory preview path')
-  expect(seen[fixture .. '/loop'] == nil, 'symlink recursion produced a repository')
-  workspace.repos()
-  expect(vim.deep_equal(workspace.repos(), repos), 'repository cache was not reused')
+  local original_pick = snacks.pick
+  local picks = {}
+  snacks.pick = function(opts) table.insert(picks, opts) end
+  local ok, err = xpcall(function()
+    local gr = spec_key_callback('plugins.git', '<leader>gr')
+    gr()
+    local repos = vim.t.workspace_repos
+    expect(repos ~= nil, 'repository discovery did not populate vim.t.workspace_repos')
+    local expected = { fixture, app, nested, linked, submodule }
+    expect(#repos == #expected, 'expected ' .. #expected .. ' repos, got ' .. #repos .. ': ' .. vim.inspect(repos))
+    local seen = {}
+    for _, repo in ipairs(repos) do
+      expect(not seen[repo], 'duplicate repository ' .. repo)
+      seen[repo] = true
+      local top = vim.uv.fs_realpath(git(repo, 'rev-parse', '--show-toplevel'))
+      expect(repo == top, 'non-normalized repository ' .. repo .. ' != ' .. top)
+    end
+    for _, repo in ipairs(expected) do expect(seen[repo], 'missing repository ' .. repo) end
+    expect(not seen[fixture .. '/bare.git'], 'bare repository was included')
+    expect(repos[1] == fixture, 'workspace root is not first')
+    expect(seen[fixture .. '/loop'] == nil, 'symlink recursion produced a repository')
+    local opts = picks[1]
+    expect(opts ~= nil, 'repository picker was not opened')
+    local items = opts.items
+    expect(items and #items == #expected, 'repository picker did not receive all repositories')
+    expect(items[1].text == '.', 'root label must be a dot')
+    expect(items[1].file == fixture, 'repository item has no native directory preview path')
+    expect(items[1].repo == fixture, 'root item repo mismatch')
+    for i, repo in ipairs(repos) do
+      expect(items[i].repo == repo and items[i].file == repo, 'repository item mismatch at ' .. i)
+    end
+    gr()
+    expect(#picks == 2, 'repository picker did not reopen')
+    expect(vim.deep_equal(picks[2].items, items), 'repository picker items changed on cache reuse')
+    expect(vim.deep_equal(vim.t.workspace_repos, repos), 'repository cache changed after reuse')
+    vim.t.workspace_repos = { fixture, app }
+    gr()
+    expect(#picks == 3, 'repository picker did not reopen for the cached list')
+    expect(#picks[3].items == 2 and picks[3].items[1].repo == fixture and picks[3].items[2].repo == app,
+      'repository picker ignored the cached tab repositories')
+  end, debug.traceback)
+  snacks.pick = original_pick
+  vim.t.workspace_root = nil
+  vim.t.workspace_repos = nil
+  if not ok then error(err, 0) end
 end)
 
 for _, dir in ipairs({ fixture, sub_source, root_a, root_b }) do vim.fn.delete(dir, 'rf') end

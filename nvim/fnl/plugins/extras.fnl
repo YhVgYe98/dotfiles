@@ -30,6 +30,12 @@
     :optional true
     :opts {:spec [(mt ["s"] :group "Surround")]}))
 
+;; 有工作区时把 Snacks picker 限定到工作区根目录
+(lambda picker-call [method]
+  (if vim.t.workspace_root
+      (call-at :snacks.picker method {:cwd vim.t.workspace_root})
+      (call-at :snacks.picker method)))
+
 (table.insert PKG (mt
     ["folke/snacks.nvim"]
     :lazy false
@@ -38,8 +44,8 @@
         :picker {:enable true} :input {:enable true}}
     :keys [
         (mt ["<leader>fb" #(call-at :snacks.picker :buffers)] :desc "Buffers")
-        (mt ["<leader>ff" #(call-at :workspace :files)] :desc "Files")
-        (mt ["<leader>fg" #(call-at :workspace :grep)] :desc "Grep")
+        (mt ["<leader>ff" #(picker-call :files)] :desc "Files")
+        (mt ["<leader>fg" #(picker-call :grep)] :desc "Grep")
         (mt ["<leader>fr" #(call-at :snacks.picker :recent)] :desc "Recent")
         (mt ["<leader>fk" #(call-at :snacks.picker :keymaps)] :desc "Keymaps")
         (mt ["<leader>fh" #(call-at :snacks.picker :help)] :desc "Help")]))

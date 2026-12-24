@@ -136,10 +136,18 @@
        :subject (. fields 5)
        :message trimmed})))
 
+(lambda sanitize-display [text]
+  (let [value (tostring (or text ""))]
+    (var out value)
+    (set out (out:gsub "\n" "\\n"))
+    (set out (out:gsub "\r" "\\r"))
+    (set out (out:gsub "\t" "\\t"))
+    out))
+
 (lambda display-path [file]
   (if (and file.old_path file.new_path (not= file.old_path file.new_path))
-      (.. file.old_path " -> " file.new_path)
-      (or file.new_path file.old_path)))
+      (.. (sanitize-display file.old_path) " -> " (sanitize-display file.new_path))
+      (sanitize-display (or file.new_path file.old_path))))
 
 (lambda stat-text [file]
   (if file.binary
@@ -261,30 +269,113 @@
     (set (. vim.bo buf :readonly) true)
     buf))
 
+(local diff-map-lhs [["q" "Close Diff"] ["<BS>" "Close Diff"] ["<leader>q" "Close Diff Tab"]])
+(local installed-maps {})
+
+(lambda capture-buffer-map [buf lhs]
+  (let [info (vim.api.nvim_buf_call buf (fn [] (vim.fn.maparg lhs :n false true)))]
+    (if (and (next info) (= info.buffer 1))
+        {:exists true
+         :callback (and (= (type info.callback) :function) info.callback)
+         :rhs info.rhs
+         :desc info.desc
+         :expr (= info.expr 1)
+         :noremap (= info.noremap 1)
+         :silent (= info.silent 1)}
+        {:exists false})))
+
+(lambda restore-buffer-maps [buf]
+  (let [saved (. installed-maps buf)]
+    (when saved
+      (when (vim.api.nvim_buf_is_valid buf)
+        (each [lhs info (pairs saved)]
+          (pcall vim.keymap.del :n lhs {:buffer buf})
+          (when info.exists
+            (let [opts {:buffer buf
+                        :desc info.desc
+                        :expr info.expr
+                        :noremap info.noremap
+                        :silent info.silent}]
+              (if info.callback
+                  (vim.keymap.set :n lhs info.callback opts)
+                  (vim.keymap.set :n lhs (or info.rhs "") opts))))))
+      (tset installed-maps buf nil))))
+
+(lambda close-diff-single-tab [diff]
+  (let [current-win (vim.api.nvim_get_current_win)
+        wins (or diff.wins [])
+        keep (if (vim.tbl_contains wins current-win)
+                 current-win
+                 (let [first-win (. wins 1)]
+                   (if (and first-win (vim.api.nvim_win_is_valid first-win)) first-win current-win)))]
+    (each [_ win (ipairs wins)]
+      (when (and (vim.api.nvim_win_is_valid win) (not= win keep))
+        (pcall vim.api.nvim_win_close win true)))
+    (when (vim.api.nvim_win_is_valid keep)
+      (let [scratch (scratch-buffer nil)]
+        (pcall vim.api.nvim_win_set_buf keep scratch)))))
+
 (lambda close-diff []
   (let [diff vim.t.commit_review_diff]
     (when diff
-      (each [_ buf (ipairs (or diff.buffers []))]
-        (when (vim.api.nvim_buf_is_valid buf)
-          (each [_ lhs (ipairs ["q" "<BS>" "<leader>q"])]
-            (let [exists (vim.api.nvim_buf_call buf
-                           (fn [] (not (vim.tbl_isempty (vim.fn.maparg lhs :n false true)))))]
-              (when exists
-                (pcall vim.keymap.del :n lhs {:buffer buf}))))))
-      (tset vim.t :commit_review_diff nil)
-      (if (> (length (vim.api.nvim_list_tabpages)) 1)
-          (pcall #(vim.cmd "tabclose"))
-          (pcall #(vim.cmd "bdelete")))
-      (let [overview (and diff.overview_tab (vim.api.nvim_tabpage_is_valid diff.overview_tab)
-                          diff.overview_tab)
-            origin (and diff.origin_tab (vim.api.nvim_tabpage_is_valid diff.origin_tab)
-                        diff.origin_tab)]
-        (if overview
-            (when (not= overview (vim.api.nvim_get_current_tabpage))
-              (pcall vim.api.nvim_set_current_tabpage overview))
-            origin
-            (when (not= origin (vim.api.nvim_get_current_tabpage))
-              (pcall vim.api.nvim_set_current_tabpage origin)))))))
+      (let [multi (> (length (vim.api.nvim_list_tabpages)) 1)]
+        (var closed false)
+        (var close-err nil)
+        (if multi
+            (let [(ok err) (pcall #(vim.cmd "tabclose"))]
+              (set closed ok)
+              (set close-err err))
+            (do
+              (close-diff-single-tab diff)
+              (set closed true)))
+        (if closed
+            (do
+              (each [_ buf (ipairs (or diff.buffers []))]
+                (restore-buffer-maps buf))
+              (tset vim.t :commit_review_diff nil)
+              (let [overview (and diff.overview_tab (vim.api.nvim_tabpage_is_valid diff.overview_tab)
+                                  diff.overview_tab)
+                    origin (and diff.origin_tab (vim.api.nvim_tabpage_is_valid diff.origin_tab)
+                                diff.origin_tab)]
+                (if overview
+                    (when (not= overview (vim.api.nvim_get_current_tabpage))
+                      (pcall vim.api.nvim_set_current_tabpage overview))
+                    origin
+                    (when (not= origin (vim.api.nvim_get_current_tabpage))
+                      (pcall vim.api.nvim_set_current_tabpage origin)))))
+            (notify (.. "Failed to close diff: " (tostring close-err))))))))
+
+(lambda install-buffer-maps [buf]
+  (when (and (vim.api.nvim_buf_is_valid buf) (not (. installed-maps buf)))
+    (let [saved {}]
+      (each [_ entry (ipairs diff-map-lhs)]
+        (let [lhs (. entry 1)
+              desc (. entry 2)]
+          (tset saved lhs (capture-buffer-map buf lhs))
+          (vim.keymap.set :n lhs close-diff {:buffer buf :desc desc})))
+      (tset installed-maps buf saved))))
+
+(lambda sync-diff-maps []
+  (let [diff vim.t.commit_review_diff
+        current-tab (vim.api.nvim_get_current_tabpage)
+        active (and diff (= diff.tab current-tab) diff.buffers)
+        desired {}]
+    (when active
+      (each [_ buf (ipairs diff.buffers)]
+        (tset desired buf true)))
+    (let [stale []]
+      (each [buf _ (pairs installed-maps)]
+        (when (not (. desired buf))
+          (table.insert stale buf)))
+      (each [_ buf (ipairs stale)]
+        (restore-buffer-maps buf)))
+    (when active
+      (each [_ buf (ipairs diff.buffers)]
+        (install-buffer-maps buf)))))
+
+(let [group (vim.api.nvim_create_augroup "commit-review-diff-maps" {:clear true})]
+  (vim.api.nvim_create_autocmd ["TabEnter" "WinEnter"]
+    {:group group :callback sync-diff-maps}))
 
 (fn place-side [win side]
   (if (or (not side) side.empty)
@@ -309,33 +400,36 @@
         bufs-before (buf-set)]
     (let [(ok err) (pcall (lambda []
       (vim.cmd.tabnew)
-      (vim.cmd (.. "lcd " (vim.fn.fnameescape repo)))
-      (let [left-win (vim.api.nvim_get_current_win)]
-        (place-side left-win opts.left)
-        (vim.cmd "rightbelow vsplit")
-        (let [right-win (vim.api.nvim_get_current_win)]
-          (place-side right-win opts.right)
-          (each [_ win (ipairs [left-win right-win])]
-            (vim.api.nvim_win_call win #(vim.cmd "diffthis")))
-          (let [left-buf (vim.api.nvim_win_get_buf left-win)
-                right-buf (vim.api.nvim_win_get_buf right-win)
-                state {:overview_tab overview-tab
-                       :origin_tab origin-tab
-                       :repo repo
-                       :buffers [left-buf right-buf]
-                       :wins [left-win right-win]}]
-            (each [key value (pairs meta)]
-              (tset state key value))
-            (tset vim.t :commit_review_diff state)
-            (each [_ buf (ipairs [left-buf right-buf])]
-              (each [_ lhs (ipairs ["q" "<BS>"])]
-                (vim.keymap.set :n lhs close-diff
-                                {:buffer buf :desc "Close Diff"}))
-              (vim.keymap.set :n "<leader>q" close-diff
-                              {:buffer buf :desc "Close Diff Tab"})))))))]
+      (let [initial-buf (vim.api.nvim_get_current_buf)]
+        (vim.cmd (.. "lcd " (vim.fn.fnameescape repo)))
+        (let [left-win (vim.api.nvim_get_current_win)]
+          (place-side left-win opts.left)
+          (vim.cmd "rightbelow vsplit")
+          (let [right-win (vim.api.nvim_get_current_win)]
+            (place-side right-win opts.right)
+            (each [_ win (ipairs [left-win right-win])]
+              (vim.api.nvim_win_call win #(vim.cmd "diffthis")))
+            (let [left-buf (vim.api.nvim_win_get_buf left-win)
+                  right-buf (vim.api.nvim_win_get_buf right-win)
+                  state {:overview_tab overview-tab
+                         :origin_tab origin-tab
+                         :tab (vim.api.nvim_get_current_tabpage)
+                         :repo repo
+                         :buffers [left-buf right-buf]
+                         :wins [left-win right-win]}]
+              (each [key value (pairs meta)]
+                (tset state key value))
+              (tset vim.t :commit_review_diff state)
+              (when (and (not= initial-buf left-buf) (not= initial-buf right-buf)
+                         (vim.api.nvim_buf_is_valid initial-buf))
+                (pcall vim.api.nvim_buf_delete initial-buf {:force true}))
+              (sync-diff-maps)))))))]
       (if ok
           vim.t.commit_review_diff
           (let [fallback (or overview-tab origin-tab)]
+            (each [buf _ (pairs installed-maps)]
+              (when (not (. bufs-before buf))
+                (restore-buffer-maps buf)))
             (close-new-tabs tabs-before fallback)
             (delete-new-buffers bufs-before)
             (when (and fallback (vim.api.nvim_tabpage_is_valid fallback))

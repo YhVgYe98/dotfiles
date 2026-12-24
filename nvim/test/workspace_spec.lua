@@ -389,7 +389,8 @@ check('workspace picker refreshes entries and opens with confirm or C-y', functi
   expect(#opts.items == 1 and opts.items[1].name == 'root-a' and opts.items[1].path == root_a, 'picker item mismatch')
   expect(opts.confirm.desc == 'Open Workspace', 'confirm action desc mismatch')
   local key = opts.win.input.keys['<c-y>']
-  expect(key and key[1] == 'open_workspace_tab' and key[2].desc == 'Open Workspace in New Tab', 'C-y action mismatch')
+  expect(key and key[1] == 'open_workspace_tab' and key[2] == nil and key.desc == 'Open Workspace in New Tab',
+    'C-y action mismatch: ' .. vim.inspect(key))
   local closed = false
   local picker = { close = function() closed = true end }
   local origin = vim.api.nvim_get_current_tabpage()
@@ -534,6 +535,8 @@ check('remote picker confirm and C-y write the request before ssh connect', func
       local write_cmd = write_call.args[#write_call.args]
       expect(write_cmd:find('mkdir -p', 1, true) and write_cmd:find('cat >', 1, true)
         and write_cmd:find('.workspace-request', 1, true), 'request write command mismatch: ' .. write_cmd)
+      expect(write_cmd:find('umask 077', 1, true) and write_cmd:find('mktemp', 1, true)
+        and write_cmd:find('mv -f', 1, true), 'request write is not atomic/private: ' .. write_cmd)
       expect(write_call.opts.text == true, 'request write is not text mode')
       local request = vim.json.decode(write_call.opts.stdin)
       expect(request.name == 'phobosX' and request.path == remote_item.path and request.host == 'server',
@@ -644,6 +647,19 @@ check('remote request hook opens a workspace only under the nvim-remote appname'
     expect(notices[2].message:find('failed to open remote workspace', 1, true)
       and notices[2].message:find('broken', 1, true),
       'unexpected hook open failure message: ' .. notices[2].message)
+    local symlink_target = remote_data .. '/symlink-target-request'
+    write_request(symlink_target, { name = 'symlink-target', path = '/tmp/symlink-target', host = 'server' })
+    vim.uv.fs_symlink(symlink_target, remote_request)
+    trigger_ui_enter()
+    vim.wait(100)
+    expect(#opened == 1, 'symlink request opened a workspace')
+    expect(vim.uv.fs_stat(symlink_target) ~= nil, 'symlink request consumed its target file')
+    expect(vim.uv.fs_lstat(remote_request) == nil, 'symlink request was not removed')
+    vim.fn.writefile({ '{"name":"partial"' }, remote_request)
+    trigger_ui_enter()
+    vim.wait(100)
+    expect(#opened == 1, 'partial request opened a workspace')
+    expect(vim.uv.fs_lstat(remote_request) == nil, 'partial request was not consumed')
   end, debug.traceback)
   vim.env.NVIM_APPNAME = original_appname
   local restore_ok, restore_err = xpcall(function() configure_workspaces() end, debug.traceback)
@@ -705,6 +721,16 @@ check('workspace picker uses native directory previews without errors', function
   local lines = table.concat(vim.api.nvim_buf_get_lines(picker.preview.win.buf, 0, -1, false), '\n')
   expect(#errors == 0, 'workspace preview errors: ' .. table.concat(errors, '; '))
   expect(not lines:find('Item has no file', 1, true), 'native preview was not selected: ' .. lines)
+  local function has_ctrl_y(buf, mode)
+    local map = vim.api.nvim_buf_call(buf, function() return vim.fn.maparg('<C-y>', mode, false, true) end)
+    return not vim.tbl_isempty(map)
+  end
+  local input_win = picker.layout.wins.input
+  local list_win = picker.layout.wins.list
+  expect(input_win and input_win.buf and has_ctrl_y(input_win.buf, 'n') and has_ctrl_y(input_win.buf, 'i'),
+    'C-y mapping missing from picker input buffer')
+  expect(list_win and list_win.buf and has_ctrl_y(list_win.buf, 'n'),
+    'C-y mapping missing from picker list buffer')
   picker:close()
 end)
 
@@ -816,6 +842,142 @@ check('repository discovery handles root, nested, worktree, submodule and bare r
   vim.t.workspace_root = nil
   vim.t.workspace_repos = nil
   if not ok then error(err, 0) end
+end)
+
+check('workspace paths with Ex metacharacters and Lua injection are escaped', function()
+  local origin = vim.api.nvim_get_current_tabpage()
+  local origin_cwd = vim.fn.getcwd()
+  local base = tmpdir()
+  table.insert(oil_roots, base)
+  local special = base .. '/ws %#|"$x'
+  local evil = base .. "/evil|lua vim.fn.writefile({'pwned'},'pwned') --"
+  vim.fn.mkdir(special, 'p')
+  vim.fn.mkdir(evil, 'p')
+  workspaces.add(special, 'special-path')
+  workspaces.add(evil, 'evil-path')
+  local notices = {}
+  local original_notify = vim.notify
+  local ok, err = xpcall(function()
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    workspaces.open('special-path')
+    expect(vim.fn.getcwd() == special, 'special workspace path mismatch: ' .. vim.fn.getcwd())
+    expect(vim.t.workspace_root == vim.uv.fs_realpath(special), 'special workspace root mismatch')
+    workspaces.open('evil-path')
+    expect(vim.fn.getcwd() == evil, 'injection workspace path mismatch: ' .. vim.fn.getcwd())
+    expect(vim.fn.filereadable(origin_cwd .. '/pwned') == 0
+      and vim.fn.filereadable(special .. '/pwned') == 0
+      and vim.fn.filereadable(evil .. '/pwned') == 0, 'workspace path executed injected Lua')
+  end, debug.traceback)
+  vim.notify = original_notify
+  if vim.api.nvim_get_current_tabpage() ~= origin then vim.cmd('tabclose') end
+  vim.api.nvim_set_current_tabpage(origin)
+  vim.cmd.cd(vim.fn.fnameescape(origin_cwd))
+  if not ok then error(err, 0) end
+  expect(#notices == 0, 'special workspace open emitted notices: ' .. vim.inspect(notices))
+end)
+
+check('duplicate workspace names validate and open the first registered path', function()
+  local first, second = tmpdir(), tmpdir()
+  table.insert(oil_roots, first)
+  table.insert(oil_roots, second)
+  local data_path = vim.fn.stdpath('data') .. '/workspaces'
+  local file = assert(io.open(data_path, 'rb'))
+  local existing = file:read('*a')
+  file:close()
+  local data = existing
+    .. ('dup-name\0%s\0\0\0\0\ndup-name\0%s\0\0\0\0\n'):format(first, second)
+  local out = assert(io.open(data_path, 'wb'))
+  out:write(data)
+  assert(out:close())
+  local original_pick = snacks.pick
+  local original_notify = vim.notify
+  local opts, notices = nil, {}
+  local origin = vim.api.nvim_get_current_tabpage()
+  local origin_cwd = vim.fn.getcwd()
+  local ok, err = xpcall(function()
+    snacks.pick = function(o) opts = o end
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    map_callback(' fw')()
+    local item
+    for _, candidate in ipairs(opts.items) do
+      if candidate.name == 'dup-name' then item = candidate break end
+    end
+    expect(item ~= nil, 'duplicate workspace missing from picker')
+    opts.confirm.action({ close = function() end }, item)
+    expect(vim.wait(1000, function() return vim.fn.getcwd() == first end, 10),
+      'duplicate workspace did not open the first registered path: ' .. vim.fn.getcwd())
+    expect(vim.t.workspace_name == 'dup-name', 'duplicate workspace hook did not record name')
+  end, debug.traceback)
+  snacks.pick = original_pick
+  vim.notify = original_notify
+  vim.api.nvim_set_current_tabpage(origin)
+  vim.cmd.cd(vim.fn.fnameescape(origin_cwd))
+  if not ok then error(err, 0) end
+  expect(#notices == 0, 'duplicate workspace open emitted notices: ' .. vim.inspect(notices))
+end)
+
+check('workspace rename rejects duplicate names', function()
+  local a, b = tmpdir(), tmpdir()
+  table.insert(oil_roots, a)
+  table.insert(oil_roots, b)
+  workspaces.add(a, 'rename-a')
+  workspaces.add(b, 'rename-b')
+  local notices = {}
+  local original_notify = vim.notify
+  vim.notify = function(message, level)
+    table.insert(notices, { message = tostring(message), level = level })
+  end
+  local ok, err = xpcall(function() workspaces.rename('rename-b', 'rename-a') end, debug.traceback)
+  vim.notify = original_notify
+  if not ok then error(err, 0) end
+  local names = {}
+  for _, item in ipairs(workspaces.get()) do names[item.name] = true end
+  expect(names['rename-a'] and names['rename-b'], 'duplicate rename was accepted')
+  expect(#notices == 1 and notices[1].level == vim.log.levels.WARN,
+    'duplicate rename did not warn: ' .. vim.inspect(notices))
+end)
+
+check('remote connect failure cleans up only its own request', function()
+  local original_get, original_pick = workspaces.get, snacks.pick
+  local original_cmd, original_notify = vim.cmd, vim.notify
+  local opts, notices, calls = nil, {}, {}
+  local remote_item = {
+    name = 'phobosX', path = '/home/zhengye.yang/phobosX', host = 'server', remote = true,
+    text = '[server] phobosX  /home/zhengye.yang/phobosX', file = '/home/zhengye.yang/phobosX',
+  }
+  local ok, err = xpcall(function()
+    workspaces.get = function() return { { name = 'root-a', path = root_a } } end
+    snacks.pick = function(o) opts = o end
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    vim.cmd = function(cmd) error('connect failed: ' .. tostring(cmd)) end
+    stub_ssh(function(call)
+      table.insert(calls, call)
+      return { code = 0, stdout = '', stderr = '' }
+    end, function()
+      map_callback(' fw')()
+      opts.confirm.action({ close = function() end }, remote_item)
+      expect(vim.wait(2000, function() return #notices >= 1 end, 10),
+        'connect failure did not notify')
+      expect(#calls == 2, 'expected write and cleanup ssh calls: ' .. #calls)
+      local cleanup_cmd = calls[2].args[#calls[2].args]
+      expect(cleanup_cmd:find('.workspace-request', 1, true) and cleanup_cmd:find('cmp -s', 1, true),
+        'cleanup command is not scoped to matching request content: ' .. cleanup_cmd)
+      expect(calls[2].opts.stdin == calls[1].opts.stdin,
+        'cleanup payload did not match the written request')
+    end)
+  end, debug.traceback)
+  vim.g.workspace_remote_hosts = {}
+  workspaces.get, snacks.pick, vim.cmd, vim.notify =
+    original_get, original_pick, original_cmd, original_notify
+  if not ok then error(err, 0) end
+  expect(#notices == 1 and notices[1].level == vim.log.levels.ERROR,
+    'connect failure did not emit one ERROR: ' .. vim.inspect(notices))
 end)
 
 for _, dir in ipairs({ fixture, sub_source, root_a, root_b }) do vim.fn.delete(dir, 'rf') end

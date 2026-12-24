@@ -9,6 +9,69 @@
 local M = {}
 local parse = require("md-agenda.parse")
 
+--- 将路径规范化为真实绝对路径(展开 ~、解析符号链接与相对路径)。
+--- 目标尚不存在时解析最近的已存在祖先目录,再拼回剩余部分。
+--- @param path string
+--- @return string
+local function path_dirname(path)
+  local trimmed = path:gsub("/+$", "")
+  if trimmed == "" then return "/" end
+  local dir = trimmed:match("^(.*)/[^/]*$")
+  if not dir or dir == "" then return "/" end
+  return dir
+end
+
+local function path_basename(path)
+  local trimmed = path:gsub("/+$", "")
+  return trimmed:match("([^/]*)$") or ""
+end
+
+local function fast_expand(path)
+  local expanded = path
+  if expanded == "~" or expanded:sub(1, 2) == "~/" then
+    local home = vim.uv.os_homedir() or vim.env.HOME or ""
+    expanded = home .. expanded:sub(2)
+  end
+  if expanded:sub(1, 1) ~= "/" then
+    local cwd = vim.uv.cwd()
+    if cwd then expanded = cwd .. "/" .. expanded end
+  end
+  return expanded
+end
+
+function M.canonical_path(path)
+  if type(path) ~= "string" or path == "" then return path end
+  local expanded
+  if vim.in_fast_event() then
+    expanded = fast_expand(path)
+  else
+    expanded = vim.fn.fnamemodify(vim.fn.expand(path), ":p")
+  end
+  local real = vim.uv.fs_realpath(expanded)
+  if real then return real end
+  local suffix = {}
+  local current = expanded
+  while true do
+    local parent = path_dirname(current)
+    if not parent or parent == "" or parent == current then break end
+    table.insert(suffix, 1, path_basename(current))
+    current = parent
+    local real_parent = vim.uv.fs_realpath(current)
+    if real_parent then
+      local result = real_parent
+      for _, part in ipairs(suffix) do
+        if result:sub(-1) == "/" then
+          result = result .. part
+        else
+          result = result .. "/" .. part
+        end
+      end
+      return result
+    end
+  end
+  return expanded
+end
+
 -- task 首行 rg 正则 (rg 用 BRE/ERE 风格, 这里用 -e 传 PCRE-like)
 -- ^#+\s\[.\](\[.*\])+\s
 --   #+  = 任意标题级别; [c] 单字符状态; 其后一个或多个紧贴方括号(内容可空); 标题前须空白
@@ -20,7 +83,7 @@ local RG_PATTERN = "^#+\\s\\[.\\](\\[.*\\])+\\s"
 function M.scan(dirs, cb)
   local expanded = {}
   for _, d in ipairs(dirs) do
-    table.insert(expanded, vim.fn.fnamemodify(vim.fn.expand(d), ":p"))
+    table.insert(expanded, M.canonical_path(d))
   end
 
   local args = { "rg", "-n", "--with-filename", "--null", "--color=never", "-t", "markdown", "-e", RG_PATTERN }
@@ -36,6 +99,7 @@ function M.scan(dirs, cb)
     local file, lnum = line:match("^(.-)%z(%d+):")
     lnum = tonumber(lnum)
     if file and lnum then
+      file = M.canonical_path(file)
       result[file] = result[file] or {}
       table.insert(result[file], lnum)
     end
@@ -83,16 +147,25 @@ function M.scan(dirs, cb)
   M._job = j
 end
 
--- 按 nvim buffer 的行语义读取文件,仅归一化 CRLF 的 \r。
--- 空文件和末尾无换行的形状与逐行 io 读取一致;独立 \r 原样保留。
+--- 读取文件行与原始编码信息(UTF-8 BOM、换行风格)。
+--- 行语义与 nvim buffer 一致:归一化 CRLF 的 \r,空文件和末尾无换行保持形状;
+--- 独立 \r 原样保留;UTF-8 BOM 被剥除,避免 loaded buffer 对比误报。
 --- @param file string
---- @return string[]|nil
-function M.read_lines(file)
+--- @return table|nil {lines=string[], bom=boolean, eol=string}
+function M.read_file_info(file)
   local f = io.open(file, "rb")
   if not f then return nil end
   local data = f:read("*a")
   f:close()
   if not data then return nil end
+
+  local bom = data:sub(1, 3) == "\239\187\191"
+  if bom then data = data:sub(4) end
+  local eol = "\n"
+  local first_newline = data:find("\n", 1, true)
+  if first_newline and first_newline > 1 and data:sub(first_newline - 1, first_newline - 1) == "\r" then
+    eol = "\r\n"
+  end
 
   local lines = {}
   local from = 1
@@ -105,7 +178,16 @@ function M.read_lines(file)
     from = newline + 1
   end
   if from <= #data then table.insert(lines, data:sub(from)) end
-  return lines
+  return { lines = lines, bom = bom, eol = eol }
+end
+
+--- 按 nvim buffer 的行语义读取文件,仅归一化 CRLF 的 \r。
+--- 空文件和末尾无换行的形状与逐行 io 读取一致;独立 \r 原样保留。
+--- @param file string
+--- @return string[]|nil
+function M.read_lines(file)
+  local info = M.read_file_info(file)
+  return info and info.lines or nil
 end
 
 -- 给定文件所有行 + marked heading 行号列表(已排序),用栈算法算 top-level 集合。
@@ -142,7 +224,10 @@ local function fence_char(line)
   local run = stripped:match("^" .. c .. "+")
   if not run or #run < 3 then return nil end
   if run:sub(1, 1) ~= c then return nil end
-  return c, #run, stripped:sub(#run + 1)
+  local trailing = stripped:sub(#run + 1)
+  -- CommonMark: 反引号 fence 的 info string 不能包含反引号
+  if c == "`" and trailing:find("`", 1, true) then return nil end
+  return c, #run, trailing
 end
 
 -- 给定 top-level marked heading 行号 + 文件所有行,扫到下一 heading_level ≤ 它的前一行(剥尾随空行),或 EOF。

@@ -3,6 +3,7 @@ local M = {}
 local date = require("md-agenda.date")
 local ui = require("md-agenda.ui")
 local config = require("md-agenda.config")
+local scan = require("md-agenda.scan")
 
 -- 手动扫描下一个占位符(避免依赖 Lua 模式的 alternation)
 -- 返回 {pos=start, len=, kind=, name=} 或 nil
@@ -125,7 +126,7 @@ function M.resolve_target_file()
   local cfg = config.get()
   local tmpl = cfg.capture_file or "~/notes/journal/%Y-%m-%d.md"
   local expanded = os.date(tmpl)
-  return vim.fn.fnamemodify(vim.fn.expand(expanded), ":p")
+  return scan.canonical_path(expanded)
 end
 
 --- 执行 task 插入:选模板 → 渲染 → 在当前 buffer 光标行上方插入 → 定位光标。

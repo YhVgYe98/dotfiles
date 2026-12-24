@@ -41,23 +41,27 @@ function M.input_date(prompt, cb)
     return date.parse_point(s)
   end
 
+  local function accept(value)
+    if value == nil or value == "" then return end
+    local v = validate(value)
+    if v then
+      cb(v)
+    else
+      vim.notify(("md-agenda: 无效日期 %s,已忽略"):format(tostring(value)), vim.log.levels.WARN)
+    end
+  end
+
   if has_input() then
     local snacks = require("snacks")
     snacks.input({
       prompt = prompt .. " (YYYY-MM-DD 或 YYYY-MM-DDThh:mm:ss)",
       default = date.now_date(),
-    }, function(value)
-      local v = validate(value)
-      if v then cb(v) end
-    end)
+    }, accept)
   else
     vim.ui.input({
       prompt = prompt .. " (YYYY-MM-DD 或 YYYY-MM-DDThh:mm:ss): ",
       default = date.now_date(),
-    }, function(value)
-      local v = validate(value)
-      if v then cb(v) end
-    end)
+    }, accept)
   end
 end
 

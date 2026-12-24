@@ -607,6 +607,13 @@ check("text date fallback rejects real invalid dates and accepts datetime", func
   vim.ui.input = original_input
   expect(vim.deep_equal(received, { "2026-02-28T12:34:56" }),
     "text fallback validation mismatch: " .. vim.inspect(received))
+  local warned_invalid = false
+  for _, notice in ipairs(notifications) do
+    if notice.level == vim.log.levels.WARN and notice.message:find("2026-02-30", 1, true) then
+      warned_invalid = true
+    end
+  end
+  expect(warned_invalid, "invalid text date did not warn: " .. vim.inspect(notifications))
 end)
 
 check("calendar counts shift both directions across years", function()
@@ -736,6 +743,188 @@ check("config list options replace defaults while maps still merge", function()
     capture_file = dir .. "/capture.md",
     templates = { default = { desc = "Task", template = "# [ ][] Captured" } },
   })
+end)
+
+check("empty map config options merge instead of replacing defaults", function()
+  new_case()
+  config.setup({ calendar = {}, keymaps = {}, templates = {} })
+  local cfg = config.get()
+  expect(cfg.calendar.week_start == 1 and cfg.calendar.min_step == 5,
+    "empty calendar map replaced defaults: " .. vim.inspect(cfg.calendar))
+  expect(cfg.keymaps.task == "<leader>mt",
+    "empty keymaps map replaced defaults: " .. vim.inspect(cfg.keymaps))
+  expect(cfg.templates.default and cfg.templates.default.template == "# [ ][%^{from}] %?",
+    "empty templates map replaced defaults: " .. vim.inspect(cfg.templates))
+  config.setup({ templates = { default = {} } })
+  cfg = config.get()
+  expect(cfg.templates.default and cfg.templates.default.template ~= nil,
+    "empty nested template map wiped defaults: " .. vim.inspect(cfg.templates))
+  config.setup({ scan_dirs = {}, default_states = {} })
+  expect(#config.get().scan_dirs == 0 and #config.get().default_states == 0,
+    "empty list options did not replace defaults")
+end)
+
+check("config rejects malformed option types and invalid calendar step", function()
+  new_case()
+  config.setup({ scan_dirs = "~/notes" })
+  local cfg = config.get()
+  expect(type(cfg.scan_dirs) == "table" and #cfg.scan_dirs > 0,
+    "malformed scan_dirs was not rejected: " .. vim.inspect(cfg.scan_dirs))
+  local saw_scan_warning = false
+  for _, notice in ipairs(notifications) do
+    if notice.level == vim.log.levels.WARN and notice.message:find("scan_dirs", 1, true) then
+      saw_scan_warning = true
+    end
+  end
+  expect(saw_scan_warning, "malformed scan_dirs did not warn: " .. vim.inspect(notifications))
+  notifications = {}
+  config.setup({ calendar = { min_step = 0 } })
+  cfg = config.get()
+  expect(cfg.calendar.min_step == 5,
+    "invalid min_step was not rejected: " .. vim.inspect(cfg.calendar))
+  local saw_step_warning = false
+  for _, notice in ipairs(notifications) do
+    if notice.level == vim.log.levels.WARN and notice.message:find("min_step", 1, true) then
+      saw_step_warning = true
+    end
+  end
+  expect(saw_step_warning, "invalid min_step did not warn: " .. vim.inspect(notifications))
+end)
+
+check("backtick fence info strings containing backticks are not fences", function()
+  local dir = new_case()
+  local task = "# [ ][2026-01-01] Task after inline backticks"
+  write(dir .. "/inline.md", { "# Notes", "", "``` inline code block ```", task })
+  local items = agenda.collect()
+  expect(#items == 1 and items[1].raw == task,
+    "inline backtick info string hid task: " .. vim.inspect(items))
+end)
+
+check("aliased capture, move targets and edits share one canonical plan", function()
+  local dir = new_case()
+  local real = dir .. "/real"
+  local link = dir .. "/link"
+  vim.fn.mkdir(real .. "/journal", "p")
+  local a = real .. "/a.md"
+  local b = real .. "/b.md"
+  local journal = real .. "/journal/2026-01-01.md"
+  local task_a = "# [ ][2026-01-01] Alpha"
+  local task_b = "# [ ][2026-01-02] Beta"
+  local task_j = "# [ ][2026-01-03] Journal"
+  write(a, { task_a })
+  write(b, { task_b })
+  write(journal, { task_j })
+  expect(uv.fs_symlink(real, link), "could not create symlink")
+  config.setup({ scan_dirs = { real }, capture_file = link .. "/journal/2026-01-01.md",
+    templates = { default = { desc = "Task", template = "# [ ][] Captured" } } })
+  bulk.open(" ")
+  local buf = vim.api.nvim_get_current_buf()
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  for i, line in ipairs(lines) do
+    if line:find("Alpha", 1, true) then
+      lines[i] = "# [ ][2026-01-01] Alpha edited"
+      lines[i - 1] = ("<!-- md-agenda:begin id=%s src=%s -->"):format(lines[i - 1]:match("id=(%d+)"), link .. "/b.md")
+    elseif line:find("Beta", 1, true) then
+      lines[i] = "# [ ][2026-01-02] Beta edited"
+    elseif line:find("Journal", 1, true) then
+      lines[i] = "# [ ][2026-01-03] Journal edited"
+    end
+  end
+  table.insert(lines, "# [ ][2026-01-04] Orphan")
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  local ok = bulk.writeback(buf)
+  expect(ok == true, "aliased writeback failed: " .. vim.inspect(notifications))
+  expect(not contains(read(a), "Alpha"), "moved Alpha stayed in source: " .. vim.inspect(read(a)))
+  local blines = read(b)
+  expect(contains(blines, "# [ ][2026-01-02] Beta edited"),
+    "Beta edit was lost to an alias plan: " .. vim.inspect(blines))
+  expect(contains(blines, "# [ ][2026-01-01] Alpha edited"),
+    "moved Alpha was lost: " .. vim.inspect(blines))
+  local jlines = read(journal)
+  expect(contains(jlines, "# [ ][2026-01-03] Journal edited"),
+    "Journal edit was lost to an alias plan: " .. vim.inspect(jlines))
+  expect(contains(jlines, "# [ ][2026-01-04] Orphan"),
+    "orphan append was lost to an alias plan: " .. vim.inspect(jlines))
+end)
+
+check("symlinked paths cannot bypass loaded-buffer conflict checks", function()
+  local dir = new_case()
+  local real = dir .. "/real"
+  local link = dir .. "/link"
+  vim.fn.mkdir(real, "p")
+  local src = real .. "/source.md"
+  local target = real .. "/target.md"
+  local task_src = "# [ ][2026-01-01] Source task"
+  local task_tgt = "# [ ][2026-01-02] Target task"
+  write(src, { task_src })
+  write(target, { task_tgt })
+  expect(uv.fs_symlink(real, link), "could not create symlink")
+  config.setup({ scan_dirs = { link }, capture_file = link .. "/capture.md",
+    templates = { default = { desc = "Task", template = "# [ ][] Captured" } } })
+  local source_buf = vim.fn.bufadd(src)
+  vim.fn.bufload(source_buf)
+  vim.api.nvim_buf_set_lines(source_buf, -1, -1, false, { "unsaved source edit" })
+  bulk.open(" ")
+  local buf = vim.api.nvim_get_current_buf()
+  replace_task_lines(buf, { ["Source task"] = "# [ ][2026-01-01] Source edited" })
+  expect(bulk.writeback(buf) == false,
+    "symlinked scan bypassed modified loaded source: " .. vim.inspect(notifications))
+  expect(read(src)[1] == task_src, "modified loaded source was overwritten on disk")
+  vim.bo[buf].modified = false
+  vim.api.nvim_buf_set_lines(source_buf, 0, -1, false, { task_src })
+  vim.bo[source_buf].modified = false
+  local target_buf = vim.fn.bufadd(target)
+  vim.fn.bufload(target_buf)
+  vim.api.nvim_buf_set_lines(target_buf, -1, -1, false, { "unsaved target edit" })
+  bulk.open(" ")
+  buf = vim.api.nvim_get_current_buf()
+  lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  for i, line in ipairs(lines) do
+    if line:find("Source task", 1, true) then
+      lines[i - 1] = ("<!-- md-agenda:begin id=%s src=%s -->"):format(lines[i - 1]:match("id=(%d+)"), link .. "/target.md")
+    end
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  expect(bulk.writeback(buf) == false,
+    "aliased move target bypassed modified loaded buffer: " .. vim.inspect(notifications))
+  expect(read(target)[1] == task_tgt, "modified loaded target was overwritten on disk")
+end)
+
+check("loaded and unloaded UTF-8 BOM files preserve a single BOM", function()
+  local dir = new_case()
+  local bom = "\239\187\191"
+  local loaded = dir .. "/loaded-bom.md"
+  local unloaded = dir .. "/unloaded-bom.md"
+  write_bytes(loaded, bom .. "# [ ][2026-01-01] Loaded BOM task\n")
+  write_bytes(unloaded, bom .. "# [ ][2026-01-02] Unloaded BOM task\n")
+  local loaded_buf = vim.fn.bufadd(loaded)
+  vim.fn.bufload(loaded_buf)
+  expect(vim.bo[loaded_buf].bomb == true, "BOM fixture was not loaded with bomb")
+  bulk.open(" ")
+  local buf = vim.api.nvim_get_current_buf()
+  replace_task_lines(buf, {
+    ["Loaded BOM task"] = "# [ ][2026-01-01] Loaded BOM edited",
+    ["Unloaded BOM task"] = "# [ ][2026-01-02] Unloaded BOM edited",
+  })
+  expect(bulk.writeback(buf) == true, "BOM writeback failed: " .. vim.inspect(notifications))
+  expect(read_bytes(loaded) == bom .. "# [ ][2026-01-01] Loaded BOM edited\n",
+    "loaded BOM bytes mismatch: " .. vim.inspect(read_bytes(loaded)))
+  expect(read_bytes(unloaded) == bom .. "# [ ][2026-01-02] Unloaded BOM edited\n",
+    "unloaded BOM bytes mismatch: " .. vim.inspect(read_bytes(unloaded)))
+end)
+
+check("unloaded CRLF sources preserve CRLF line endings", function()
+  local dir = new_case()
+  local src = dir .. "/unloaded-crlf.md"
+  local original = "# [ ][2026-01-01] CRLF unloaded"
+  local edited = "# [ ][2026-01-01] CRLF unloaded edited"
+  write_bytes(src, original .. "\r\nbody\r\n")
+  bulk.open(" ")
+  local buf = vim.api.nvim_get_current_buf()
+  replace_task_lines(buf, { ["CRLF unloaded"] = edited })
+  expect(bulk.writeback(buf) == true, "unloaded CRLF write failed: " .. vim.inspect(notifications))
+  expect(read_bytes(src) == edited .. "\r\nbody\r\n",
+    "unloaded CRLF write changed EOL: " .. vim.inspect(read_bytes(src)))
 end)
 
 check("bulk delete confirms large deletions and backs up sources first", function()

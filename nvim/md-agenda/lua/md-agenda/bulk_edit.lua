@@ -69,11 +69,13 @@ local function group_by_file(items)
   return by_file
 end
 
--- 找已加载的 nvim buffer(按文件绝对路径)
+-- 找已加载的 nvim buffer(按规范化真实路径比较,别名/符号链接不能绕过)
 local function find_loaded_buf(path)
+  local target = scan.canonical_path(path)
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(b) then
-      if vim.api.nvim_buf_get_name(b) == path then return b end
+      local name = vim.api.nvim_buf_get_name(b)
+      if name ~= "" and scan.canonical_path(name) == target then return b end
     end
   end
   return nil
@@ -192,7 +194,8 @@ local function prepare_write_plan(file, file_ops)
   end
 
   local loaded_lines = loaded_buf and vim.api.nvim_buf_get_lines(loaded_buf, 0, -1, false) or nil
-  local cur_lines = scan.read_lines(file)
+  local file_info = scan.read_file_info(file)
+  local cur_lines = file_info and file_info.lines or nil
   if not cur_lines then
     -- 文件不存在:若有 replace/delete op 则失败,只有 append 则从空开始(创建)
     if #file_ops.replaces > 0 or #file_ops.deletes > 0 then
@@ -280,6 +283,8 @@ local function prepare_write_plan(file, file_ops)
     loaded_buf = loaded_buf,
     cur_lines = cur_lines,
     new_lines = new_lines,
+    bom = file_info and file_info.bom or false,
+    eol = file_info and file_info.eol or "\n",
   }
 end
 
@@ -302,8 +307,16 @@ local function write_plan(plan)
       local ok, result = pcall(vim.fn.mkdir, dir, "p")
       if not ok or result ~= 1 then return false, "mkdir failed: " .. tostring(result) end
     end
-    local ok, result = pcall(vim.fn.writefile, plan.new_lines, plan.file)
-    if not ok or result ~= 0 then return false, "write failed: " .. tostring(result) end
+    local content = ""
+    if #plan.new_lines > 0 then
+      content = table.concat(plan.new_lines, plan.eol) .. plan.eol
+    end
+    if plan.bom then content = "\239\187\191" .. content end
+    local f, open_err = io.open(plan.file, "wb")
+    if not f then return false, "write failed: " .. tostring(open_err) end
+    local wrote, write_err = f:write(content)
+    local closed, close_err = f:close()
+    if not wrote or not closed then return false, "write failed: " .. tostring(write_err or close_err) end
   end
   state.mtimes[plan.file] = get_mtime(plan.file)
   return true
@@ -368,15 +381,16 @@ function M.writeback(buf)
       if l ~= "" then all_empty = false; break end
     end
 
-    if blk.src ~= meta.file then
-      -- 移动语义:从原文件删 + 追加到新文件
-      if vim.fn.filereadable(blk.src) ~= 1 then
-        vim.notify(("md-agenda: 移动目标不存在 %s,写回中止 id=%s"):format(blk.src, blk.id), vim.log.levels.ERROR)
+    local target = scan.canonical_path(blk.src)
+    if target ~= meta.file then
+      -- 移动语义:从原文件删 + 追加到新文件(路径按真实路径归并)
+      if vim.fn.filereadable(target) ~= 1 then
+        vim.notify(("md-agenda: 移动目标不存在 %s,写回中止 id=%s"):format(target, blk.id), vim.log.levels.ERROR)
         return false
       end
       table.insert(file_ops(meta.file).deletes, delete_op(meta))
       if not all_empty then
-        table.insert(file_ops(blk.src).appends, vim.deepcopy(blk.new_lines))
+        table.insert(file_ops(target).appends, vim.deepcopy(blk.new_lines))
       end
     elseif all_empty then
       table.insert(file_ops(meta.file).deletes, delete_op(meta))

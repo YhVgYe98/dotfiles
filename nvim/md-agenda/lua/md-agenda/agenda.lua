@@ -22,6 +22,7 @@ function M.collect()
       local blocks = scan.split_blocks(file, lnums)
       local parsed = parse.parse_blocks(blocks)
       for _, it in ipairs(parsed) do
+        it.file = scan.canonical_path(it.file)
         table.insert(items, it)
       end
     end

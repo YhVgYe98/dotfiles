@@ -77,17 +77,44 @@
       (let [label (if (= repo root) "." (or (vim.fs.relpath root repo) repo))]
         {:text label :repo repo :file repo}))))
 
+(lambda repo-from-git-dir []
+  (let [raw vim.b.git_dir]
+    (when (and raw (not= raw ""))
+      (let [expanded (vim.fn.fnamemodify raw ":p")
+            git-dir (expanded:match "^(.-)/*$")
+            base (vim.fs.basename git-dir)
+            candidate (if (= base ".git")
+                        (vim.fs.dirname git-dir)
+                        (let [pointer (vim.fs.joinpath git-dir "gitdir")
+                              stat (vim.uv.fs_lstat pointer)]
+                          (when (and stat (= stat.type "file"))
+                            (let [f (io.open pointer "r")]
+                              (when f
+                                (let [line (f:read "*l")]
+                                  (f:close)
+                                  (when line
+                                    (let [target (vim.trim line)]
+                                      (if (= (vim.fs.basename target) ".git")
+                                          (vim.fs.dirname target)
+                                          target)))))))))
+            repo (when candidate (repo-at candidate))]
+        (or repo
+            (when candidate (vim.uv.fs_realpath candidate)))))))
+
 (lambda current-repo []
-  (let [name (vim.api.nvim_buf_get_name 0)
-        dir (if (= vim.bo.filetype "oil")
-                (let [oil-dir (call-at :oil :get_current_dir 0)]
-                  (if (and oil-dir (not= oil-dir ""))
-                      oil-dir
-                      (vim.fn.getcwd)))
-                (if (= name "") (vim.fn.getcwd) (vim.fs.dirname (vim.fn.fnamemodify name ":p"))))
-        repo (repo-at dir)]
-    (when (not repo) (notify "Current buffer is not in a Git worktree"))
-    repo))
+  (let [from-git-dir (repo-from-git-dir)]
+    (if from-git-dir
+        from-git-dir
+        (let [name (vim.api.nvim_buf_get_name 0)
+              dir (if (= vim.bo.filetype "oil")
+                      (let [oil-dir (call-at :oil :get_current_dir 0)]
+                        (if (and oil-dir (not= oil-dir ""))
+                            oil-dir
+                            (vim.fn.getcwd)))
+                      (if (= name "") (vim.fn.getcwd) (vim.fs.dirname (vim.fn.fnamemodify name ":p"))))
+              repo (repo-at dir)]
+          (when (not repo) (notify "Current buffer is not in a Git worktree"))
+          repo))))
 
 (lambda real-file? []
   (let [name (vim.api.nvim_buf_get_name 0)]
@@ -167,12 +194,18 @@
       (notify (.. "Failed to open diff: " (tostring err))))))
 
 (lambda repo-relative-path [repo path]
+  ;; 不解析最终路径分量: tracked symlink 的 diff 对象应是 symlink 本身,而不是目标文件。
   (let [root (or (vim.uv.fs_realpath repo) repo)
-        abs (or (vim.uv.fs_realpath path) path)
+        abs (vim.fn.fnamemodify path ":p")
+        dir (vim.fs.dirname abs)
+        base (vim.fs.basename abs)
+        real-dir (or (vim.uv.fs_realpath dir) dir)
+        full (vim.fs.joinpath real-dir base)
         prefix (.. root "/")]
-    (if (= (abs:sub 1 (length prefix)) prefix)
-        (abs:sub (+ 1 (length prefix)))
-        (vim.fs.relpath root abs))))
+    (if (= full root) ""
+        (= (full:sub 1 (length prefix)) prefix)
+        (full:sub (+ 1 (length prefix)))
+        (vim.fs.relpath root full))))
 
 (fn open-worktree-diff [base kind missing-message]
   (when (require-file-buffer missing-message)

@@ -109,12 +109,13 @@
 (vim.api.nvim_create_user_command "LspToggle"
   (fn []
     (if vim.g.lsp_disabled
-        (do
-          (set vim.g.lsp_disabled false)
-          (when (and lsp-enabled
-                     (= (vim.fn.exists "#nvim.lsp.enable#FileType") 1))
-            (vim.cmd "doautoall nvim.lsp.enable FileType"))
-          (vim.notify "LSP: 已启动" vim.log.levels.INFO))
+        (if (and lsp-enabled
+                 (= (vim.fn.exists "#nvim.lsp.enable#FileType") 1))
+            (do
+              (set vim.g.lsp_disabled false)
+              (vim.cmd "doautoall nvim.lsp.enable FileType")
+              (vim.notify "LSP: 已启动" vim.log.levels.INFO))
+            (vim.notify "LSP: 当前会话未启用 LSP, 无法启动 (请检查 NVIM_NO_LSP/NVIM_APPNAME 或可用配置)" vim.log.levels.WARN))
         (do
           (each [_ client (ipairs (vim.lsp.get_clients))]
             (client:stop))

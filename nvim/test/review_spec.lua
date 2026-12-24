@@ -2051,6 +2051,163 @@ check('NO_LSP disabling behavior remains in force', function()
   expect(require('utils')['lsp-enabled'] == false, 'LSP was unexpectedly enabled in isolated test')
 end)
 
+check('gd mappings are scoped to the diff tab and cleaned on native close', guard(function()
+  use_source()
+  local origin, source = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_buf()
+  local tabs = #vim.api.nvim_list_tabpages()
+  map_callback(' gd')
+  wait_diff(tabs, 'gd mapping scope')
+  local diff_tab = vim.api.nvim_get_current_tabpage()
+  expect(diff_tab ~= origin, 'gd did not open a diff tab')
+  local active = vim.fn.maparg('q', 'n', false, true)
+  expect(active.buffer == 1 and active.desc == 'Close Diff', 'diff q mapping missing: ' .. vim.inspect(active))
+  vim.api.nvim_set_current_tabpage(origin)
+  for _, lhs in ipairs({ 'q', '<BS>', ' q' }) do
+    local leaked = vim.api.nvim_buf_call(source, function() return vim.fn.maparg(lhs, 'n', false, true) end)
+    expect(leaked.buffer ~= 1, 'diff mapping leaked to worktree buffer: ' .. lhs .. ' ' .. vim.inspect(leaked))
+  end
+  vim.api.nvim_set_current_tabpage(diff_tab)
+  expect(not vim.tbl_isempty(vim.fn.maparg('q', 'n', false, true)), 'diff mapping not restored on re-enter')
+  vim.cmd('tabclose')
+  expect(vim.api.nvim_get_current_tabpage() == origin, 'native tabclose did not return to origin')
+  expect(not vim.api.nvim_tabpage_is_valid(diff_tab), 'native tabclose did not close the diff tab')
+  for _, lhs in ipairs({ 'q', '<BS>', ' q' }) do
+    local leaked = vim.api.nvim_buf_call(source, function() return vim.fn.maparg(lhs, 'n', false, true) end)
+    expect(leaked.buffer ~= 1, 'native close left mapping on worktree buffer: ' .. lhs)
+  end
+end))
+
+check('gd on a tracked symlink diffs the symlink object, not its target', guard(function()
+  local sym_repo = vim.fn.tempname()
+  vim.fn.mkdir(sym_repo, 'p')
+  local function gitrun(...)
+    local res = vim.system({ 'git', '-C', sym_repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ... },
+      { text = true }):wait()
+    expect(res.code == 0, 'git failed: ' .. tostring(res.stderr or res.stdout))
+    return vim.trim(res.stdout or '')
+  end
+  gitrun('init', '-q')
+  vim.fn.writefile({ 'target line' }, sym_repo .. '/target.lua')
+  expect(vim.uv.fs_symlink('target.lua', sym_repo .. '/link.lua'), 'could not create tracked symlink')
+  gitrun('add', '.')
+  gitrun('commit', '-qm', 'symlink init')
+  vim.fn.writefile({ 'target changed' }, sym_repo .. '/target.lua')
+  vim.cmd.edit(vim.fn.fnameescape(sym_repo .. '/link.lua'))
+  local source = vim.api.nvim_get_current_buf()
+  expect(vim.api.nvim_buf_get_name(source) == sym_repo .. '/link.lua',
+    'symlink buffer name changed: ' .. vim.api.nvim_buf_get_name(source))
+  local origin = vim.api.nvim_get_current_tabpage()
+  local tabs = #vim.api.nvim_list_tabpages()
+  map_callback(' gd')
+  wait_diff(tabs, 'symlink gd')
+  local left_win = diff_wins()
+  local left_buf = vim.api.nvim_win_get_buf(left_win)
+  expect_buf_text(left_buf, show_text(sym_repo, ':link.lua'), 'symlink gd left')
+  press('q')
+  wait_current_tab(origin, 'symlink gd close')
+  vim.fn.delete(sym_repo, 'rf')
+  use_source()
+end))
+
+check('gd on an untracked file does not leak the empty left-side tab buffer', guard(function()
+  use_source()
+  local untracked = root .. '/untracked.txt'
+  vim.fn.writefile({ 'new file' }, untracked)
+  vim.cmd.edit(vim.fn.fnameescape(untracked))
+  local origin = vim.api.nvim_get_current_tabpage()
+  local before = {}
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do before[buf] = true end
+  local tabs = #vim.api.nvim_list_tabpages()
+  map_callback(' gd')
+  wait_diff(tabs, 'untracked gd')
+  press('q')
+  wait_current_tab(origin, 'untracked gd close')
+  local leaked = {}
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if not before[buf] and vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].buflisted then
+      table.insert(leaked, buf)
+    end
+  end
+  expect(#leaked == 0, 'untracked diff leaked listed buffers: ' .. vim.inspect(leaked))
+  vim.fn.delete(untracked)
+  use_source()
+end))
+
+check('gl from a Fugitive status buffer opens the repository graph', guard(function()
+  use_source()
+  map_callback(' gs')
+  expect(vim.wait(5000, function() return vim.bo.filetype == 'fugitive' end, 20), 'gs did not open status')
+  local origin = vim.api.nvim_get_current_tabpage()
+  local tabs = #vim.api.nvim_list_tabpages()
+  local notices = capture_notices(function() map_callback(' gl') end)
+  local opened = vim.wait(5000, function() return vim.bo.filetype == 'floggraph' end, 20)
+  expect(opened, 'gl from status did not open graph; notices=' .. vim.inspect(notices))
+  expect(#notices == 0, 'gl from status emitted notices: ' .. vim.inspect(notices))
+  expect(#vim.api.nvim_list_tabpages() == tabs + 1, 'gl from status did not open one graph tab')
+  local text = graph_text()
+  expect(text:find('second', 1, true) or text:find('init', 1, true), 'status graph misses commits: ' .. text)
+  map_callback(' gq')
+  expect(vim.api.nvim_get_current_tabpage() == origin, 'closing status graph did not return to status tab')
+  if vim.bo.filetype == 'fugitive' then vim.cmd('bdelete') end
+  use_source()
+end))
+
+check('commit overview escapes newline filenames without splitting rows', guard(function()
+  local nl_repo = vim.fn.tempname()
+  vim.fn.mkdir(nl_repo, 'p')
+  local function gitrun(...)
+    local res = vim.system({ 'git', '-C', nl_repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ... },
+      { text = true }):wait()
+    expect(res.code == 0, 'git failed: ' .. tostring(res.stderr or res.stdout))
+    return vim.trim(res.stdout or '')
+  end
+  gitrun('init', '-q')
+  vim.fn.writefile({ 'return 1' }, nl_repo .. '/only.lua')
+  gitrun('add', 'only.lua')
+  gitrun('commit', '-qm', 'base commit')
+  local weird = 'new\nline.lua'
+  vim.fn.writefile({ 'return 2' }, nl_repo .. '/' .. weird)
+  gitrun('add', '--', weird)
+  gitrun('commit', '-qm', 'newline filename commit')
+  local graph = open_graph(nl_repo)
+  local overview = open_commit_overview(graph, 'newline filename commit', '<CR>')
+  local lines = vim.api.nvim_buf_get_lines(overview.buf, 0, -1, false)
+  local found = false
+  for _, line in ipairs(lines) do
+    if line:find('new\\nline.lua', 1, true) then found = true end
+    expect(not line:find('\n', 1, true), 'overview row contains a raw newline')
+  end
+  expect(found, 'overview did not escape newline filename: ' .. table.concat(lines, '\n'))
+  close_overview_with_q(overview, graph)
+  close_graph(graph.origin)
+  vim.fn.delete(nl_repo, 'rf')
+  use_source()
+end))
+
+check('q in a last-tab diff closes both diff windows without stranding state', function()
+  use_source()
+  local origin, source = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_buf()
+  local tabs = #vim.api.nvim_list_tabpages()
+  map_callback(' gd')
+  wait_diff(tabs, 'single-tab gd')
+  local diff_tab = vim.api.nvim_get_current_tabpage()
+  vim.api.nvim_set_current_tabpage(origin)
+  vim.cmd('tabclose')
+  expect(vim.api.nvim_get_current_tabpage() == diff_tab, 'origin tab close did not leave the diff tab')
+  local notices = capture_notices(function() press('q') end)
+  expect(#notices == 0, 'single-tab diff q emitted notices: ' .. vim.inspect(notices))
+  expect(vim.t.commit_review_diff == nil, 'single-tab diff q left diff state')
+  expect(#vim.api.nvim_list_wins() == 1, 'single-tab diff q left extra windows: ' .. #vim.api.nvim_list_wins())
+  local buf = vim.api.nvim_get_current_buf()
+  expect(vim.api.nvim_buf_get_name(buf):find('^fugitive://', 1) == nil,
+    'single-tab diff q left a fugitive buffer active')
+  expect(vim.tbl_isempty(vim.fn.maparg('q', 'n', false, true)), 'single-tab diff q left a q mapping')
+  local leaked = vim.api.nvim_buf_call(source, function() return vim.fn.maparg('q', 'n', false, true) end)
+  expect(leaked.buffer ~= 1, 'single-tab diff q left a mapping on the worktree buffer')
+  vim.cmd('tabnew ' .. vim.fn.fnameescape(root .. '/x.lua'))
+  main_tab = vim.api.nvim_get_current_tabpage()
+end)
+
 vim.wait(1000)
 vim.fn.delete(root, 'rf')
 for _, dir in ipairs(oil_fixtures) do vim.fn.delete(dir, 'rf') end

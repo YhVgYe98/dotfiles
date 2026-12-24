@@ -211,6 +211,25 @@ print("DOWNLOAD_CLEANUP_OK")]]
   expect(vim.list_contains(argv, "-L") and vim.list_contains(argv, "-o"), "curl download argv changed unexpectedly")
 end)
 
+check("R13: LspToggle reports failure without claiming success when LSP cannot start", function()
+  local original_notify = vim.notify
+  local original_disabled = vim.g.lsp_disabled
+  local notices = {}
+  local ok, err = pcall(function()
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    vim.g.lsp_disabled = true
+    vim.cmd("LspToggle")
+    expect(vim.g.lsp_disabled == true, "LspToggle cleared disabled state without an enabled LSP config")
+    expect(#notices == 1 and notices[1].level == vim.log.levels.WARN, "unexpected notices: " .. vim.inspect(notices))
+    expect(not notices[1].message:find("已启动", 1, true), "LspToggle falsely reported started: " .. notices[1].message)
+  end)
+  vim.notify = original_notify
+  vim.g.lsp_disabled = original_disabled
+  expect(ok, tostring(err))
+end)
+
 check("R13: NO_LSP restore never bypasses the startup disable guard", function()
   local original_cmd = vim.cmd
   local original_start = vim.lsp.start
@@ -239,7 +258,7 @@ check("R13: NO_LSP restore never bypasses the startup disable guard", function()
     vim.g.lsp_disabled = true
     original_cmd("LspToggle")
     expect(start_calls == 0 and resume_calls == 0, "disabled LSP attempted to resume")
-    expect(vim.g.lsp_disabled == false, "LspToggle did not clear the stop state")
+    expect(vim.g.lsp_disabled == true, "LspToggle cleared the stop state without a startable LSP config")
 
     -- Negative control: an unguarded resume would be observed by this active probe.
     vim.cmd("doautoall nvim.lsp.enable FileType")
@@ -256,6 +275,7 @@ end)
 check("R13: global stop and resume cover every loaded matching buffer", function()
   local actual_utils = package.loaded.utils
   local actual_core = package.loaded["plugins.core"]
+  local original_disabled = vim.g.lsp_disabled
   package.loaded.utils = vim.tbl_extend("force", {}, actual_utils, { ["lsp-enabled"] = true })
   package.loaded["plugins.core"] = nil
   require("plugins.core")
@@ -301,7 +321,102 @@ check("R13: global stop and resume cover every loaded matching buffer", function
   end
   for _, bufnr in ipairs(buffers) do vim.cmd("bwipeout! " .. bufnr) end
   package.loaded.utils = actual_utils
+  package.loaded["plugins.core"] = nil
+  local reloaded, reload_err = pcall(require, "plugins.core")
   package.loaded["plugins.core"] = actual_core
+  vim.g.lsp_disabled = original_disabled
+  expect(reloaded, tostring(reload_err))
+end)
+
+check("R13: reload test restores the real LspToggle command", function()
+  local original_notify = vim.notify
+  local original_disabled = vim.g.lsp_disabled
+  local notices = {}
+  local ok, err = pcall(function()
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    vim.g.lsp_disabled = true
+    vim.cmd("LspToggle")
+    expect(vim.g.lsp_disabled == true, "restored LspToggle used the fake enabled state")
+    expect(#notices == 1 and notices[1].level == vim.log.levels.WARN, "restored LspToggle notice mismatch: " .. vim.inspect(notices))
+  end)
+  vim.notify = original_notify
+  vim.g.lsp_disabled = original_disabled
+  expect(ok, tostring(err))
+end)
+
+check("R13: full startup disables LSP for NVIM_APPNAME=nvim-remote only", function()
+  local parent_config = vim.fn.stdpath("config")
+  local parent_data = vim.fn.stdpath("data")
+  local function make_root(name, appname)
+    local root = fixture .. "/" .. name
+    for _, sub in ipairs({ "config", "data", "state", "cache" }) do
+      vim.fn.mkdir(root .. "/" .. sub, "p")
+    end
+    local app = appname or "nvim"
+    local config_link = root .. "/config/" .. app
+    expect(vim.uv.fs_symlink(parent_config, config_link), "failed to link child config: " .. config_link)
+    local data_dir = root .. "/data/" .. app
+    vim.fn.mkdir(data_dir, "p")
+    for _, entry in ipairs({ "lazy", "site", "mason", "snacks", "fennel-1.6.1.lua" }) do
+      local source = parent_data .. "/" .. entry
+      if vim.uv.fs_stat(source) then
+        expect(vim.uv.fs_symlink(source, data_dir .. "/" .. entry), "failed to link child data: " .. entry)
+      end
+    end
+    return root
+  end
+  local function probe(root, appname, expect_enabled)
+    local app = appname or "nvim"
+    local env = vim.fn.environ()
+    env.NVIM_APPNAME = appname
+    env.NVIM_NO_LSP = "0"
+    env.XDG_CONFIG_HOME = root .. "/config"
+    env.XDG_DATA_HOME = root .. "/data"
+    env.XDG_STATE_HOME = root .. "/state"
+    env.XDG_CACHE_HOME = root .. "/cache"
+    local verify = ([[
+vim.api.nvim_exec_autocmds("User", { pattern = "VeryLazy" })
+vim.wait(1000)
+local lazy = require("lazy.core.config")
+local enabled_count = 0
+for _ in pairs(vim.lsp._enabled_configs or {}) do enabled_count = enabled_count + 1 end
+local result = {
+  registered_mason = lazy.plugins["mason-lspconfig.nvim"] ~= nil,
+  registered_lspconfig = lazy.plugins["nvim-lspconfig"] ~= nil,
+  loaded_mason = package.loaded["mason-lspconfig"] ~= nil,
+  loaded_lspconfig = package.loaded["lspconfig"] ~= nil,
+  enabled_count = enabled_count,
+  clients = #vim.lsp.get_clients(),
+  org = vim.lsp.is_enabled("org"),
+}
+print("PROBE=" .. vim.json.encode(result))
+]])
+    local result = vim.system({
+      vim.v.progpath, "--headless", "-u", root .. "/config/" .. app .. "/init.lua",
+      "-c", "lua " .. verify, "-c", "qa!",
+    }, { env = env, text = true, timeout = 60000 }):wait()
+    expect(result.code == 0, "startup probe failed: " .. vim.inspect(result))
+    local encoded = (result.stdout .. result.stderr):match("PROBE=([^\n]+)")
+    expect(encoded ~= nil, "startup probe produced no result: " .. vim.inspect(result))
+    local state = vim.json.decode(encoded)
+    expect(state.clients == 0, "unexpected LSP clients: " .. vim.inspect(state))
+    expect(state.org == false, "org LSP unexpectedly enabled: " .. vim.inspect(state))
+    if expect_enabled then
+      expect(state.registered_mason and state.registered_lspconfig, "local control did not register LSP plugins: " .. vim.inspect(state))
+      expect(state.loaded_mason, "local control did not load mason-lspconfig: " .. vim.inspect(state))
+      expect(state.enabled_count > 0, "local control enabled no LSP configs: " .. vim.inspect(state))
+    else
+      expect(not state.registered_mason and not state.registered_lspconfig, "remote registered LSP plugins: " .. vim.inspect(state))
+      expect(not state.loaded_mason and not state.loaded_lspconfig, "remote loaded LSP plugins: " .. vim.inspect(state))
+      expect(state.enabled_count == 0, "remote enabled LSP configs: " .. vim.inspect(state))
+    end
+  end
+  local remote_root = make_root("remote-startup", "nvim-remote")
+  probe(remote_root, "nvim-remote", false)
+  local local_root = make_root("local-startup", nil)
+  probe(local_root, nil, true)
 end)
 
 check("R14: the real TSX parser parses typescriptreact syntax", function()

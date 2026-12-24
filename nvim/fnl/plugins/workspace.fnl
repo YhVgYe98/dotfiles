@@ -21,7 +21,9 @@
 (local remote-read-command
   (.. "sh -c 'd=\"" remote-dir "\"; if [ -f \"$d/workspaces\" ]; then cat \"$d/workspaces\"; fi'"))
 (local remote-write-command
-  (.. "sh -c 'd=\"" remote-dir "\"; mkdir -p \"$d\" && cat > \"$d/" request-filename "\"'"))
+  (.. "sh -c 'umask 077; d=\"" remote-dir "\"; mkdir -p \"$d\" || exit 1; chmod 700 \"$d\" 2>/dev/null || true; tmp=$(mktemp \"$d/" request-filename ".XXXXXX\") || exit 1; cat > \"$tmp\" && mv -f \"$tmp\" \"$d/" request-filename "\" || { rm -f \"$tmp\"; exit 1; }'"))
+(local remote-delete-command
+  (.. "sh -c 'd=\"" remote-dir "\"; f=\"$d/" request-filename "\"; if [ -f \"$f\" ] && cmp -s - \"$f\"; then rm -f \"$f\"; fi'"))
 (local ssh-wait-ms 8000)
 
 (lambda normalize [path]
@@ -98,19 +100,34 @@
 (lambda maybe-open-remote-request []
   (when (= vim.env.NVIM_APPNAME remote-appname)
     (let [path (request-path)
-          stat (vim.uv.fs_stat path)]
-      (when (and stat (= stat.type "file"))
-        (let [(read-ok content) (pcall #(table.concat (vim.fn.readfile path) "\n"))]
-          (vim.fn.delete path)
-          (if (not read-ok)
-              (vim.notify (.. "Workspaces: failed to read remote workspace request: " (tostring content))
-                          vim.log.levels.ERROR)
-              (let [(decode-ok request) (pcall vim.json.decode content)]
-                (if (and decode-ok (= (type request) :table)
-                         (= (type request.name) :string) (not= request.name ""))
-                    (vim.schedule #(open-remote-request request.name))
-                    (vim.notify "Workspaces: ignored invalid remote workspace request"
-                                vim.log.levels.WARN)))))))))
+          stat (vim.uv.fs_lstat path)]
+      (when stat
+        (if (not= stat.type "file")
+            (do
+              (when (= stat.type "link") (vim.fn.delete path))
+              (vim.notify "Workspaces: ignored invalid remote workspace request"
+                          vim.log.levels.WARN))
+            (let [claim (.. path ".claim." (tostring (vim.uv.os_getpid))
+                            "." (tostring (vim.uv.hrtime)))]
+              (let [(ok renamed) (pcall vim.uv.fs_rename path claim)]
+                (when (and ok renamed)
+                  (let [claim-stat (vim.uv.fs_lstat claim)]
+                    (if (and claim-stat (= claim-stat.type "file"))
+                        (let [(read-ok content) (pcall #(table.concat (vim.fn.readfile claim) "\n"))]
+                          (vim.fn.delete claim)
+                          (if (not read-ok)
+                              (vim.notify (.. "Workspaces: failed to read remote workspace request: " (tostring content))
+                                          vim.log.levels.ERROR)
+                              (let [(decode-ok request) (pcall vim.json.decode content)]
+                                (if (and decode-ok (= (type request) :table)
+                                         (= (type request.name) :string) (not= request.name ""))
+                                    (vim.schedule #(open-remote-request request.name))
+                                    (vim.notify "Workspaces: ignored invalid remote workspace request"
+                                                vim.log.levels.WARN)))))
+                        (do
+                          (vim.fn.delete claim)
+                          (vim.notify "Workspaces: ignored invalid remote workspace request"
+                                      vim.log.levels.WARN))))))))))))
 
 (lambda setup []
   (call-at :workspaces :setup
@@ -121,6 +138,38 @@
      :auto_open false
      :auto_dir false
      :hooks {:open record-tab-context}})
+  (let [ws-mod (require :workspaces)]
+    ;; 保护第三方 workspaces.nvim: 用 fnameescape 处理 tcd 路径,避免 | % # 等 Ex 元字符注入
+    (when (not ws-mod._safe_open_installed)
+      (let [original-open ws-mod.open]
+        (tset ws-mod :open
+              (lambda [name]
+                (if (not name)
+                    (original-open nil)
+                    (let [original-cmd vim.cmd
+                          wrapped (fn [arg]
+                                    (if (and (= (type arg) :string)
+                                             (arg:match "^tcd "))
+                                        (original-cmd (.. "tcd " (vim.fn.fnameescape (arg:sub 5))))
+                                        (original-cmd arg)))]
+                      (set vim.cmd wrapped)
+                      (let [(ok result) (pcall #(original-open name))]
+                        (set vim.cmd original-cmd)
+                        (if ok result (error result)))))))
+        (tset ws-mod :_safe_open_installed true)))
+    (when (not ws-mod._safe_rename_installed)
+      (let [original-rename ws-mod.rename]
+        (tset ws-mod :rename
+              (lambda [name new-name]
+                (var duplicate false)
+                (each [_ item (ipairs (call-at :workspaces :get))]
+                  (when (and (= item.name new-name) (not= item.name name))
+                    (set duplicate true)))
+                (if duplicate
+                    (vim.notify (.. "Workspaces: name already exists: " new-name)
+                                vim.log.levels.WARN)
+                    (original-rename name new-name))))
+        (tset ws-mod :_safe_rename_installed true))))
   (let [group (vim.api.nvim_create_augroup "workspace-remote-request" {:clear true})]
     (when (= vim.env.NVIM_APPNAME remote-appname)
       (vim.api.nvim_create_autocmd "UIEnter" {:group group :callback maybe-open-remote-request})
@@ -141,8 +190,10 @@
 
 (lambda registered-workspace [name]
   (var found nil)
+  (var matched false)
   (each [_ item (ipairs (call-at :workspaces :get))]
-    (when (= item.name name)
+    (when (and (not matched) (= item.name name))
+      (set matched true)
       (let [path (vim.uv.fs_realpath item.path)]
         (when path (set found {:name name :path path})))))
   found)
@@ -183,21 +234,29 @@
           (vim.notify (.. "Workspaces: failed to write remote workspace request to " item.host
                           ": " (tostring result))
                       vim.log.levels.ERROR)
-          false)
+          nil)
         (= result.code 0)
-        true
+        payload
         (do
           (vim.notify (.. "Workspaces: failed to write remote workspace request to " item.host
                           ": " (result-detail result))
                       vim.log.levels.ERROR)
-          false))))
+          nil))))
+
+(lambda cleanup-remote-request [item payload]
+  (pcall (lambda []
+           (let [process (vim.system (ssh-args item.host remote-delete-command)
+                                     {:stdin payload :text true})]
+             (process:wait 2000)))))
 
 (lambda open-remote-workspace [item]
-  (when (write-remote-request item)
-    (let [(ok err) (pcall #(vim.cmd (.. "connect ssh://" item.host)))]
-      (when (not ok)
-        (vim.notify (.. "Workspaces: failed to connect to " item.host ": " (tostring err))
-                    vim.log.levels.ERROR)))))
+  (let [payload (write-remote-request item)]
+    (when payload
+      (let [(ok err) (pcall #(vim.cmd (.. "connect ssh://" item.host)))]
+        (when (not ok)
+          (cleanup-remote-request item payload)
+          (vim.notify (.. "Workspaces: failed to connect to " item.host ": " (tostring err))
+                      vim.log.levels.ERROR))))))
 
 (lambda pick-workspaces []
   (let [items (icollect [_ item (ipairs (call-at :workspaces :get))]
@@ -227,9 +286,10 @@
                       (call-at :snacks.picker.preview :file ctx)))
        :confirm open
        :actions {:open_workspace_tab open-tab}
-       :win {:input {:keys {"<c-y>" ["open_workspace_tab" {:mode ["n" "i"]
-                                                            :desc "Open Workspace in New Tab"}]}}
-             :list {:keys {"<c-y>" ["open_workspace_tab" {:desc "Open Workspace in New Tab"}]}}}})))
+       :win {:input {:keys {"<c-y>" (mt ["open_workspace_tab"] :mode ["n" "i"]
+                                                  :desc "Open Workspace in New Tab")}}
+             :list {:keys {"<c-y>" (mt ["open_workspace_tab"] :mode ["n"]
+                                                 :desc "Open Workspace in New Tab")}}}})))
 
 (table.insert PKG (mt
     ["natecraddock/workspaces.nvim"]

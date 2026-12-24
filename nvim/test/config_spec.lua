@@ -263,6 +263,41 @@ check("R10: concurrent first startup shares Fennel bootstrap", function()
   end
 end)
 
+check("R4: stale Fennel temp from a dead bootstrap is swept", function()
+  local fennel_src = vim.fn.stdpath("data") .. "/fennel-1.6.1.lua"
+  expect(vim.fn.filereadable(fennel_src) == 1, "parent Fennel source is missing: " .. fennel_src)
+  write_executable(fakebin .. "/curl", {
+    "#!/bin/sh",
+    "out=",
+    "while [ \"$#\" -gt 0 ]; do",
+    "  if [ \"$1\" = -o ]; then shift; out=\"$1\"; fi",
+    "  shift",
+    "done",
+    "cp \"$CONFIG_SPEC_FENNEL_SRC\" \"$out\"",
+  })
+  local root = fixture .. "/bootstrap-stale-temp"
+  vim.fn.mkdir(root .. "/config/nvim/fnl", "p")
+  vim.fn.mkdir(root .. "/cache/nvim", "p")
+  vim.fn.writefile({ "(print \"BOOTSTRAP_OK\")" }, root .. "/config/nvim/fnl/init.fnl")
+  local stale = root .. "/cache/nvim/fennel-1.6.1.lua.2147483647.123.tmp"
+  vim.fn.writefile({ "stale temp" }, stale)
+  local env = vim.fn.environ()
+  env.NVIM_APPNAME = nil
+  env.NVIM_NO_LSP = "1"
+  env.PATH = fakebin .. ":" .. original_path
+  env.XDG_CONFIG_HOME = root .. "/config"
+  env.XDG_DATA_HOME = root .. "/data"
+  env.XDG_STATE_HOME = root .. "/state"
+  env.XDG_CACHE_HOME = root .. "/cache"
+  env.CONFIG_SPEC_FENNEL_SRC = fennel_src
+  local result = vim.system({
+    vim.v.progpath, "--headless", "-u", vim.fn.stdpath("config") .. "/init.lua", "-c", "qa!",
+  }, { env = env, text = true, timeout = 30000 }):wait()
+  expect(result.code == 0 and (result.stdout .. result.stderr):find("BOOTSTRAP_OK", 1, true) ~= nil,
+    "stale-temp bootstrap failed: " .. vim.inspect(result))
+  expect(vim.uv.fs_stat(stale) == nil, "stale Fennel temp was not swept: " .. stale)
+end)
+
 check("R13: LspToggle reports failure without claiming success when LSP cannot start", function()
   local original_notify = vim.notify
   local original_disabled = vim.g.lsp_disabled

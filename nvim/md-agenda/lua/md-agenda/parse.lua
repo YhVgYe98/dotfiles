@@ -12,16 +12,39 @@ local date = require("md-agenda.date")
 M.LINE_PAT = "^#+%s%[(.)%]%[(.-)%](.*)$"
 local LINE_PAT = M.LINE_PAT
 
--- 标记区(ts + 紧贴的额外方括号)之后必须出现空白,与 scan.RG_PATTERN 保持一致。
--- 标题本身可以以 [ 开头(如 [tag] title),这里只消费紧贴标记区的括号组。
-local function marker_boundary_valid(rest)
-  local tail = rest
-  while tail:sub(1, 1) == "[" do
-    local group, after = tail:match("^(%b[])(.*)$")
-    if not group then return false end
-    tail = after
+-- rg 默认 \s 是 Unicode 空白;Lua %s 只认 ASCII,这里补齐 rg 会返回的空白码点。
+local UNICODE_WS = {
+  "\194\133", "\194\160", "\225\154\128",
+  "\226\128\128", "\226\128\129", "\226\128\130", "\226\128\131",
+  "\226\128\132", "\226\128\133", "\226\128\134", "\226\128\135",
+  "\226\128\136", "\226\128\137", "\226\128\138",
+  "\226\128\168", "\226\128\169", "\226\128\175",
+  "\226\129\159", "\227\128\128",
+}
+
+local function starts_with_whitespace(s)
+  if s == "" then return false end
+  if s:match("^%s") then return true end
+  for _, ws in ipairs(UNICODE_WS) do
+    if s:sub(1, #ws) == ws then return true end
   end
-  return tail:match("^%s") ~= nil
+  return false
+end
+
+-- 标记区(ts + 紧贴的额外方括号)之后必须出现空白,与 scan.RG_PATTERN 保持一致。
+-- rg 的贪婪 \[.*\] 会把后续方括号组(甚至方括号前的文本)吞进标记区,只要某个
+-- 闭合 ] 后出现空白就视为命中;这里接受同样的形式,避免 rg 命中而 parse 丢弃。
+local function marker_boundary_valid(rest)
+  if starts_with_whitespace(rest) then return true end
+  local open = rest:find("[", 1, true)
+  if not open then return false end
+  local i = open + 1
+  while true do
+    local close = rest:find("]", i, true)
+    if not close then return false end
+    if starts_with_whitespace(rest:sub(close + 1)) then return true end
+    i = close + 1
+  end
 end
 
 --- heading 级别(任何级别 heading,不必带 [c][ts] 标记)。
@@ -39,6 +62,17 @@ end
 function M.is_task_line(line)
   local state, _, rest = line:match(LINE_PAT)
   return state ~= nil and marker_boundary_valid(rest)
+end
+
+--- 判断一行是否能被 parse_block 接受(语法 + 合法时间戳)。
+--- scan.split_blocks 用它过滤 rg 命中行,避免被拒绝的父行隐藏有效子行。
+--- @param line string
+--- @return boolean
+function M.is_parseable_task_line(line)
+  local state, ts, rest = line:match(LINE_PAT)
+  if state == nil then return false end
+  if not marker_boundary_valid(rest) then return false end
+  return date.parse_when(ts) ~= nil
 end
 
 --- 解析单个 block

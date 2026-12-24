@@ -631,6 +631,34 @@ check("calendar counts shift both directions across years", function()
   expect(result == "2024-12-01", "backward count mismatch: " .. tostring(result))
 end)
 
+check("calendar keeps cursor day when entering time mode", function()
+  new_case()
+  local result
+  calendar.pick({ default = "2026-01-15" }, function(value) result = value end)
+  feed("l")
+  feed("t")
+  feed("<CR>")
+  expect(result and result:match("^2026%-01%-16T"),
+    "cursor day was lost entering time mode: " .. tostring(result))
+  result = nil
+  calendar.pick({ default = "2026-01-15" }, function(value) result = value end)
+  feed("l")
+  feed("l")
+  feed("t")
+  feed("k")
+  feed("<CR>")
+  expect(result and result:match("^2026%-01%-17T"),
+    "cursor day was lost after time navigation: " .. tostring(result))
+  result = nil
+  calendar.pick({ default = "2026-01-15" }, function(value) result = value end)
+  feed("l")
+  feed("t")
+  feed("d")
+  feed("<CR>")
+  expect(result and result:match("^2026%-01%-16T"),
+    "cursor day was lost after leaving time mode: " .. tostring(result))
+end)
+
 check("async capture edits its origin rather than the later buffer", function()
   local dir = new_case()
   local a = dir .. "/a.md"
@@ -1138,6 +1166,48 @@ check("env vars in scan_dirs and capture_file expand at config boundary", functi
   if not ok then error(err, 0) end
 end)
 
+check("config paths expand env once and tilde without globbing", function()
+  new_case()
+  local home = vim.uv.os_homedir() or vim.env.HOME
+  expect(scan.expand_config_path("~/notes/[ab]") == home .. "/notes/[ab]",
+    "tilde path expanded glob: " .. tostring(scan.expand_config_path("~/notes/[ab]")))
+  expect(scan.expand_config_path("~/notes/{x,y}/cap.md") == home .. "/notes/{x,y}/cap.md",
+    "tilde path expanded braces: " .. tostring(scan.expand_config_path("~/notes/{x,y}/cap.md")))
+  local pw = vim.uv.os_get_passwd()
+  if pw and pw.username and pw.username ~= "" then
+    local bare = "~" .. pw.username
+    expect(scan.expand_config_path(bare) == home,
+      "bare ~user was not expanded: " .. tostring(scan.expand_config_path(bare)))
+    expect(scan.expand_config_path(bare .. "/notes") == home .. "/notes",
+      "~user/ path was not expanded: " .. tostring(scan.expand_config_path(bare .. "/notes")))
+  end
+  local names = { "MD4_INNER", "MD4_DOLLAR", "MD4_TILDE", "MD4_MISSING" }
+  local previous = {}
+  for _, name in ipairs(names) do previous[name] = vim.env[name] end
+  vim.env.MD4_INNER = "/inner"
+  vim.env.MD4_DOLLAR = "$MD4_INNER/x"
+  vim.env.MD4_TILDE = "~/tilde/x"
+  vim.env.MD4_MISSING = nil
+  local ok, err = xpcall(function()
+    expect(scan.expand_config_path("$MD4_DOLLAR") == "$MD4_INNER/x",
+      "$VAR value was expanded twice: " .. tostring(scan.expand_config_path("$MD4_DOLLAR")))
+    expect(scan.expand_config_path("${MD4_DOLLAR}") == "$MD4_INNER/x",
+      "dollar-brace value was expanded twice: " .. tostring(scan.expand_config_path("${MD4_DOLLAR}")))
+    expect(scan.expand_config_path("$MD4_TILDE") == "~/tilde/x",
+      "env value tilde was expanded: " .. tostring(scan.expand_config_path("$MD4_TILDE")))
+    expect(scan.expand_config_path("${MD4_TILDE}") == "~/tilde/x",
+      "dollar-brace env value tilde was expanded: " .. tostring(scan.expand_config_path("${MD4_TILDE}")))
+    expect(scan.expand_config_path("$MD4_MISSING/x") == "$MD4_MISSING/x",
+      "undefined $VAR was not preserved")
+    expect(scan.expand_config_path("${MD4_MISSING}/x") == "${MD4_MISSING}/x",
+      "undefined dollar-brace VAR was not preserved")
+  end, debug.traceback)
+  for _, name in ipairs(names) do
+    if previous[name] == nil then vim.env[name] = nil else vim.env[name] = previous[name] end
+  end
+  if not ok then error(err, 0) end
+end)
+
 check("newline filenames in scan dirs are parsed without misattribution", function()
   local dir = new_case()
   local weird = dir .. "/new\nline.md"
@@ -1145,6 +1215,84 @@ check("newline filenames in scan dirs are parsed without misattribution", functi
   local items = agenda.collect()
   expect(#items == 1 and items[1].title == "Newline name task",
     "newline filename task was dropped or misattributed: " .. vim.inspect(items))
+end)
+
+check("bulk open/edit/writeback supports newline filenames", function()
+  local dir = new_case()
+  local weird = dir .. "/bulk\nnewline.md"
+  write_bytes(weird, "# [ ][2026-01-01] Newline bulk task\n")
+  bulk.open(" ")
+  local buf = vim.api.nvim_get_current_buf()
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local found_marker = false
+  for _, line in ipairs(lines) do
+    if line:find("md-agenda:begin", 1, true) and line:find("src_enc=", 1, true) then
+      found_marker = true
+    end
+    expect(not line:find("bulk\nnewline.md", 1, true),
+      "newline path was embedded in marker line: " .. line)
+  end
+  expect(found_marker, "newline path marker was not encoded: " .. vim.inspect(lines))
+  replace_task_lines(buf, { ["Newline bulk task"] = "# [ ][2026-01-01] Newline bulk edited" })
+  expect(bulk.writeback(buf) == true,
+    "newline filename bulk writeback failed: " .. vim.inspect(notifications))
+  expect(read_bytes(weird) == "# [ ][2026-01-01] Newline bulk edited\n",
+    "newline filename writeback mismatch: " .. vim.inspect(read_bytes(weird)))
+end)
+
+check("Unicode whitespace and rg bracket forms stay parseable; rejected lines do not hide children", function()
+  local dir = new_case()
+  local forms = {
+    "# [ ][2026-01-01]\227\128\128Fullwidth",
+    "# [ ][2026-01-02]\194\160NBSP",
+    "# [ ][2026-01-03]\226\128\131EM",
+    "# [ ][2026-01-04]Parent [x] ",
+    "# [ ][2026-01-05][a[b] Title",
+    "# [ ][2026-01-06][a]b] Title",
+    "# [ ][2026-01-07]\\[x\\] title",
+    "# [ ][2026-01-08]NoSpace",
+  }
+  write(dir .. "/forms.md", forms)
+  for i = 1, 7 do
+    expect(parse.is_task_line(forms[i]) == true,
+      "rg-matched task form was rejected by parse: " .. forms[i])
+  end
+  expect(parse.is_task_line(forms[8]) == false, "no-space task line was accepted")
+  local items = agenda.collect()
+  expect(#items == 7, "scan/parse task form mismatch: " .. vim.inspect(items))
+  local hide_dir = new_case()
+  write(hide_dir .. "/hide.md", {
+    "# [ ][not-a-date] Invalid parent",
+    "## [ ][2026-01-02] Visible child",
+  })
+  local hidden = agenda.collect()
+  expect(#hidden == 1 and hidden[1].title == "Visible child",
+    "rejected parent hid valid child: " .. vim.inspect(hidden))
+end)
+
+check("malformed task-looking orphan aborts writeback instead of dropping text", function()
+  local dir = new_case()
+  local cap = dir .. "/capture.md"
+  bulk.open(" ")
+  local buf = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(buf, -1, -1, false, {
+    "# [ ][2026-01-02]NoSpace typo task",
+  })
+  notifications = {}
+  expect(bulk.writeback(buf) == false, "malformed orphan writeback unexpectedly succeeded")
+  expect(vim.bo[buf].modified, "malformed orphan abort cleared bulk modified")
+  expect(vim.fn.filereadable(cap) == 0 or #read(cap) == 0,
+    "malformed orphan was written to capture")
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  expect(contains(lines, "NoSpace typo task"), "malformed orphan line was dropped")
+  local saw_error = false
+  for _, notice in ipairs(notifications) do
+    if notice.level == vim.log.levels.ERROR
+      and (notice.message:find("orphan", 1, true) or notice.message:find("不合法", 1, true)) then
+      saw_error = true
+    end
+  end
+  expect(saw_error, "malformed orphan abort did not explain: " .. vim.inspect(notifications))
 end)
 
 check("capture named placeholders accept identifier characters", function()

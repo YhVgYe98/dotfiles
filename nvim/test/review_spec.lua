@@ -2269,6 +2269,104 @@ check('revision diffs refuse colon-prefixed filenames instead of opening worktre
   use_source()
 end))
 
+check('colon filename boundary allows safe names and refuses only ambiguous revision/index forms', guard(function()
+  local repo = vim.fn.tempname()
+  vim.fn.mkdir(repo, 'p')
+  local function gitrun(...)
+    local res = vim.system({ 'git', '-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ... },
+      { text = true }):wait()
+    expect(res.code == 0, 'git failed: ' .. tostring(res.stderr or res.stdout))
+    return vim.trim(res.stdout or '')
+  end
+  gitrun('init', '-q')
+  local safe = { 'a-b:c.lua', '1a:b.lua', '_a:b.lua' }
+  local all = vim.list_extend({ 'ab:c.lua', ':weird.lua' }, safe)
+  for _, path in ipairs(all) do
+    vim.fn.writefile({ 'return 1' }, repo .. '/' .. path)
+  end
+  gitrun('add', '-A')
+  gitrun('commit', '-qm', 'colon base commit')
+  for _, path in ipairs(all) do
+    vim.fn.writefile({ 'return 2' }, repo .. '/' .. path)
+  end
+  gitrun('add', '-A')
+  gitrun('commit', '-qm', 'colon boundary commit')
+  local graph = open_graph(repo)
+  local overview = open_commit_overview(graph, 'colon boundary commit', '<CR>')
+  for _, path in ipairs(safe) do
+    local _, row = open_file_diff(overview, path)
+    local left_win, right_win = diff_wins()
+    side_by_side(left_win, right_win, 'colon safe diff ' .. path)
+    local left_buf, right_buf = vim.api.nvim_win_get_buf(left_win), vim.api.nvim_win_get_buf(right_win)
+    expect_buf_text(left_buf, 'return 1', 'colon safe left ' .. path)
+    expect_buf_text(right_buf, 'return 2', 'colon safe right ' .. path)
+    close_diff_to_overview(overview, row, 'q')
+  end
+  local row = row_for_file(overview, 'ab:c.lua')
+  vim.api.nvim_win_set_cursor(overview.win, { row, 0 })
+  local tabs_before = #vim.api.nvim_list_tabpages()
+  local notices = capture_notices(function() press('<CR>') end)
+  expect(#notices == 1 and notices[1].message:find('colon', 1, true) ~= nil,
+    'ambiguous revision colon did not refuse: ' .. vim.inspect(notices))
+  expect(#vim.api.nvim_list_tabpages() == tabs_before, 'ambiguous revision colon changed tab count')
+  close_overview_with_q(overview, graph)
+  close_graph(graph.origin)
+
+  for _, path in ipairs({ 'ab:c.lua', ':weird.lua' }) do
+    vim.fn.writefile({ 'return 3' }, repo .. '/' .. path)
+  end
+  gitrun('add', '-A')
+  for _, path in ipairs({ 'ab:c.lua', ':weird.lua' }) do
+    vim.fn.writefile({ 'return 4' }, repo .. '/' .. path)
+  end
+  vim.cmd('edit! ' .. vim.fn.fnameescape(repo .. '/ab:c.lua'))
+  local origin = vim.api.nvim_get_current_tabpage()
+  local tabs = #vim.api.nvim_list_tabpages()
+  local gd_notices = capture_notices(function() map_callback(' gd') end)
+  expect(#gd_notices == 0, 'gd on safe index colon emitted notices: ' .. vim.inspect(gd_notices))
+  wait_diff(tabs, 'gd colon index')
+  local left_win, right_win = diff_wins()
+  local left_buf, right_buf = vim.api.nvim_win_get_buf(left_win), vim.api.nvim_win_get_buf(right_win)
+  expect_buf_text(left_buf, run({ 'git', '-C', repo, 'cat-file', '-p', ':ab:c.lua' }), 'gd colon index left')
+  expect_buf_text(right_buf, 'return 4', 'gd colon index right')
+  vim.api.nvim_set_current_win(right_win)
+  press('q')
+  wait_current_tab(origin, 'gd colon index close')
+
+  vim.cmd('edit! ' .. vim.fn.fnameescape(repo .. '/a-b:c.lua'))
+  local gd_origin = vim.api.nvim_get_current_tabpage()
+  local gd_tabs = #vim.api.nvim_list_tabpages()
+  local gd2_notices = capture_notices(function() map_callback(' gD') end)
+  expect(#gd2_notices == 0, 'gD on safe colon emitted notices: ' .. vim.inspect(gd2_notices))
+  wait_diff(gd_tabs, 'gD colon safe')
+  local l2, r2 = diff_wins()
+  expect_buf_text(vim.api.nvim_win_get_buf(l2), 'return 1', 'gD safe left')
+  expect_buf_text(vim.api.nvim_win_get_buf(r2), 'return 2', 'gD safe right')
+  vim.api.nvim_set_current_win(r2)
+  press('q')
+  wait_current_tab(gd_origin, 'gD colon safe close')
+
+  vim.cmd('edit! ' .. vim.fn.fnameescape(repo .. '/ab:c.lua'))
+  local gd3_origin = vim.api.nvim_get_current_tabpage()
+  local gd3_tabs = #vim.api.nvim_list_tabpages()
+  local gd3_notices = capture_notices(function() map_callback(' gD') end)
+  expect(#gd3_notices == 1 and gd3_notices[1].message:find('colon', 1, true) ~= nil,
+    'ambiguous revision gD did not refuse: ' .. vim.inspect(gd3_notices))
+  expect(#vim.api.nvim_list_tabpages() == gd3_tabs, 'ambiguous revision gD changed tab count')
+  expect(vim.api.nvim_get_current_tabpage() == gd3_origin, 'ambiguous revision gD left origin tab')
+
+  vim.cmd('edit! ' .. vim.fn.fnameescape(repo .. '/:weird.lua'))
+  local weird_origin = vim.api.nvim_get_current_tabpage()
+  local weird_tabs = #vim.api.nvim_list_tabpages()
+  local weird_notices = capture_notices(function() map_callback(' gd') end)
+  expect(#weird_notices == 1 and weird_notices[1].message:find('colon', 1, true) ~= nil,
+    'leading colon index did not refuse: ' .. vim.inspect(weird_notices))
+  expect(#vim.api.nvim_list_tabpages() == weird_tabs, 'leading colon index changed tab count')
+  expect(vim.api.nvim_get_current_tabpage() == weird_origin, 'leading colon index left origin tab')
+  vim.fn.delete(repo, 'rf')
+  use_source()
+end))
+
 check('gl opens commits for a repository with a separate git directory', guard(function()
   local base = vim.fn.tempname()
   local work = base .. '/work'

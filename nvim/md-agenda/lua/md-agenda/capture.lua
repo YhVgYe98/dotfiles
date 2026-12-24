@@ -126,7 +126,7 @@ function M.resolve_target_file()
   local cfg = config.get()
   local tmpl = cfg.capture_file or "~/notes/journal/%Y-%m-%d.md"
   local expanded = os.date(tmpl)
-  return scan.canonical_path(scan.expand_config_path(expanded))
+  return scan.canonical_path(scan.expand_config_path(expanded), { no_tilde = true })
 end
 
 --- 执行 task 插入:选模板 → 渲染 → 在当前 buffer 光标行上方插入 → 定位光标。

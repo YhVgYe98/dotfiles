@@ -263,6 +263,10 @@ end
 
 -- 时间模式: t 进入(左右切 小时/分钟, 上下调值, 分钟步长固定)
 local function set_time(self)
+  if not self.time_active then
+    local day = cursor_day(self)
+    if day then self.d = day end
+  end
   if not self.has_time then
     local t = os.date("*t")
     self.hour, self.min = t.hour, t.min

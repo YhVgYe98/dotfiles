@@ -387,13 +387,17 @@
   (vim.api.nvim_create_autocmd ["TabEnter" "WinEnter"]
     {:group group :callback sync-diff-maps}))
 
-(lambda check-diff-path [path]
+(lambda check-diff-path [path kind]
   (when (or (path:find "\n" 1 true) (path:find "\r" 1 true))
     (error "Cannot open diff for a filename containing a newline"))
-  ;; Fugitive parses `<rev>:<path>` and leading `ab:` in a path as a URL-like
-  ;; revision; refuse instead of silently showing the worktree file.
-  (when (path:match "^[^/]*:")
-    (error "Cannot open revision diff for a filename whose first path component contains a colon")))
+  ;; Fugitive parses `<rev>:<path>` and leading `ab:` as a URL-like revision.
+  ;; Revision side is only ambiguous for a first component matching letters+colon;
+  ;; index side (`:0:path`) is only ambiguous for a leading colon.
+  (if (= kind :index)
+      (when (path:match "^:")
+        (error "Cannot open index diff for a filename starting with a colon"))
+      (when (path:match "^%a+:")
+        (error "Cannot open revision diff for a filename whose first path component starts with letters followed by a colon"))))
 
 (fn place-side [win side]
   (if (or (not side) side.empty)
@@ -404,11 +408,11 @@
       (vim.api.nvim_win_set_buf win side.worktree)
       side.index
       (do
-        (check-diff-path side.path)
+        (check-diff-path side.path :index)
         (vim.cmd (.. "Gedit " (vim.fn.fnameescape (.. ":" side.path)))))
       side.rev
       (do
-        (check-diff-path side.path)
+        (check-diff-path side.path :rev)
         (vim.cmd (.. "Gedit " (vim.fn.fnameescape (.. side.rev ":" side.path)))))
       (error (.. "invalid diff side: " (vim.inspect side)))))
 

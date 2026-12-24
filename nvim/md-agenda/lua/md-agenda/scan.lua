@@ -26,9 +26,9 @@ local function path_basename(path)
   return trimmed:match("([^/]*)$") or ""
 end
 
-local function literal_expand(path)
+local function literal_expand(path, no_tilde)
   local expanded = path
-  if expanded == "~" or expanded:sub(1, 2) == "~/" then
+  if not no_tilde and (expanded == "~" or expanded:sub(1, 2) == "~/") then
     local home = vim.uv.os_homedir() or vim.env.HOME or ""
     expanded = home .. expanded:sub(2)
   end
@@ -39,34 +39,80 @@ local function literal_expand(path)
   return expanded
 end
 
+local function expand_tilde_prefix(path)
+  local home = vim.uv.os_homedir() or vim.env.HOME or ""
+  if path == "~" then
+    return home ~= "" and home or path
+  end
+  if path:sub(1, 2) == "~/" then
+    return home ~= "" and (home .. path:sub(2)) or path
+  end
+  local user, rest = path:match("^~([%w_%-%.]+)(/.*)$")
+  if not user then
+    local bare = path:match("^~([%w_%-%.]+)$")
+    if bare then user, rest = bare, "" end
+  end
+  if user then
+    -- 只展开 ~user 前缀本身,后缀按字面保留,不能触发 glob/花括号展开。
+    local ok, user_home = pcall(vim.fn.expand, "~" .. user)
+    if ok and type(user_home) == "string" and user_home ~= "" and user_home ~= ("~" .. user) then
+      return user_home .. rest
+    end
+  end
+  return path
+end
+
+local function expand_env_once(path)
+  local out = {}
+  local i = 1
+  while i <= #path do
+    local c = path:sub(i, i)
+    if c == "$" then
+      local braced = path:match("^%${([%w_]+)}", i)
+      if braced then
+        local value = vim.env[braced]
+        if type(value) == "string" then
+          table.insert(out, value)
+        else
+          table.insert(out, path:sub(i, i + #braced + 2))
+        end
+        i = i + #braced + 3
+      else
+        local name = path:match("^%$([%a_][%w_]*)", i)
+        if name then
+          local value = vim.env[name]
+          if type(value) == "string" then
+            table.insert(out, value)
+          else
+            table.insert(out, path:sub(i, i + #name))
+          end
+          i = i + #name + 1
+        else
+          table.insert(out, "$")
+          i = i + 1
+        end
+      end
+    else
+      table.insert(out, c)
+      i = i + 1
+    end
+  end
+  return table.concat(out)
+end
+
 --- 展开用户配置路径中的环境变量与 ~user(仅用于 scan_dirs/capture_file 配置边界)。
+--- 环境变量替换与 ~ 前缀展开各只做一次,替换结果不再二次解析。
 --- 已解析的源文件名/移动目标必须继续走字面 canonical_path,不能调用此函数。
 --- @param path string
 --- @return string
 function M.expand_config_path(path)
   if type(path) ~= "string" or path == "" then return path end
-  local function env_value(name)
-    local value = vim.env[name]
-    if type(value) == "string" then return value end
-    return nil
-  end
-  local expanded = path:gsub("%${([%w_]+)}", function(name)
-    return env_value(name) or ("${" .. name .. "}")
-  end)
-  expanded = expanded:gsub("%$([%a_][%w_]*)", function(name)
-    return env_value(name) or ("$" .. name)
-  end)
-  -- 仅对 ~ / ~user 形式调用 vim.fn.expand,避免把配置里的字面 %/# 当作 Ex 文件名展开。
-  if expanded == "~" or expanded:sub(1, 2) == "~/" or expanded:match("^~[^/]+/") then
-    local ok, v = pcall(vim.fn.expand, expanded)
-    if ok and type(v) == "string" and v ~= "" then expanded = v end
-  end
-  return expanded
+  return expand_env_once(expand_tilde_prefix(path))
 end
 
-function M.canonical_path(path)
+function M.canonical_path(path, opts)
   if type(path) ~= "string" or path == "" then return path end
-  local expanded = literal_expand(path)
+  local expanded = literal_expand(path, opts and opts.no_tilde)
   local real = vim.uv.fs_realpath(expanded)
   if real then return real end
   local suffix = {}
@@ -103,7 +149,7 @@ local RG_PATTERN = "^#+\\s\\[.\\](\\[.*\\])+\\s"
 function M.scan(dirs, cb)
   local expanded = {}
   for _, d in ipairs(dirs) do
-    table.insert(expanded, M.canonical_path(M.expand_config_path(d)))
+    table.insert(expanded, M.canonical_path(M.expand_config_path(d), { no_tilde = true }))
   end
 
   local args = { "rg", "-n", "--with-filename", "--null", "--color=never", "-t", "markdown", "-e", RG_PATTERN }
@@ -338,7 +384,7 @@ function M.split_blocks(file, lnums)
       in_fence = true
       fence_c = fc
       fence_len = fl
-    elseif marked[i] then
+    elseif marked[i] and parse.is_parseable_task_line(line) then
       table.insert(filtered_lnums, i)
     end
   end

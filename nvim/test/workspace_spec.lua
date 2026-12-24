@@ -681,6 +681,53 @@ check('remote request hook opens a workspace only under the nvim-remote appname'
   if not restore_ok then error(restore_err, 0) end
 end)
 
+check('remote request hook claims before expiry and does not delete a fresh replacement', function()
+  local original_appname = vim.env.NVIM_APPNAME
+  local original_open, original_notify = workspaces.open, vim.notify
+  local original_lstat = vim.uv.fs_lstat
+  local opened, notices = {}, {}
+  local remote_data = vim.env.XDG_DATA_HOME .. '/nvim-remote'
+  local remote_request = remote_data .. '/.workspace-request'
+  local function write_request(path, request)
+    vim.fn.mkdir(vim.fn.fnamemodify(path, ':h'), 'p')
+    vim.fn.writefile({ vim.json.encode(request) }, path)
+  end
+  local injected = false
+  local ok, err = xpcall(function()
+    workspaces.open = function(name) table.insert(opened, name) end
+    vim.notify = function(message, level)
+      table.insert(notices, { message = tostring(message), level = level })
+    end
+    vim.env.NVIM_APPNAME = 'nvim-remote'
+    configure_workspaces()
+    vim.wait(100)
+    write_request(remote_request, { name = 'stale', path = '/tmp/stale', host = 'server' })
+    local old = os.time() - 3600
+    expect(vim.uv.fs_utime(remote_request, old, old), 'could not age request')
+    vim.uv.fs_lstat = function(path)
+      local stat = original_lstat(path)
+      if not injected and path == remote_request and stat then
+        injected = true
+        vim.fn.delete(remote_request)
+        write_request(remote_request, { name = 'fresh', path = '/tmp/fresh', host = 'server' })
+      end
+      return stat
+    end
+    vim.api.nvim_exec_autocmds('UIEnter', { group = 'workspace-remote-request' })
+    expect(vim.wait(1000, function() return #opened >= 1 end, 10),
+      'hook did not open the fresh replacement: ' .. vim.inspect(notices))
+    expect(opened[1] == 'fresh', 'hook opened the wrong request: ' .. vim.inspect(opened))
+    expect(vim.uv.fs_lstat(remote_request) == nil, 'hook left the consumed request behind')
+  end, debug.traceback)
+  vim.uv.fs_lstat = original_lstat
+  pcall(vim.fn.delete, remote_request)
+  vim.env.NVIM_APPNAME = original_appname
+  local restore_ok, restore_err = xpcall(function() configure_workspaces() end, debug.traceback)
+  workspaces.open, vim.notify = original_open, original_notify
+  if not ok then error(err, 0) end
+  if not restore_ok then error(restore_err, 0) end
+end)
+
 check('remote appname setup registers a persistent UIEnter hook, local appname does not', function()
   local original_appname = vim.env.NVIM_APPNAME
   local ok, err = xpcall(function()
@@ -1020,6 +1067,8 @@ check('remote request write command rejects pending requests and symlinked data 
   expect(write_cmd, 'missing write command')
   expect(write_cmd:find('ln ', 1, true) and write_cmd:find('trap', 1, true),
     'write command lacks atomic link/trap: ' .. write_cmd)
+  expect(write_cmd:find('.workspace-request.lock', 1, true) and write_cmd:find('mkdir', 1, true),
+    'write command lacks stale-replacement lock: ' .. write_cmd)
   local xdg = tmpdir()
   local function run_write(data_home, payload)
     local env = vim.tbl_extend('force', vim.fn.environ(), { XDG_DATA_HOME = data_home })
@@ -1044,6 +1093,26 @@ check('remote request write command rejects pending requests and symlinked data 
   local stale = run_write(xdg, payload2)
   expect(stale.code == 0, 'stale request was not replaced: ' .. vim.inspect(stale))
   expect(vim.fn.readfile(req)[1] == payload2, 'stale request replacement payload mismatch')
+
+  for round = 1, 3 do
+    local stale_time = os.time() - 3600
+    expect(vim.uv.fs_utime(req, stale_time, stale_time), 'could not age request for race round ' .. round)
+    local payload3 = '{"name":"three","path":"/tmp/three","host":"server"}'
+    local payload4 = '{"name":"four","path":"/tmp/four","host":"server"}'
+    local env = vim.tbl_extend('force', vim.fn.environ(), { XDG_DATA_HOME = xdg })
+    local p1 = vim.system({ 'sh', '-c', write_cmd }, { env = env, stdin = payload3, text = true })
+    local p2 = vim.system({ 'sh', '-c', write_cmd }, { env = env, stdin = payload4, text = true })
+    local r1, r2 = p1:wait(), p2:wait()
+    local codes = { r1.code, r2.code }
+    table.sort(codes)
+    expect(codes[1] == 0 and codes[2] == 2,
+      'stale replacement writers were not serialized: ' .. vim.inspect({ r1, r2 }))
+    local final = vim.fn.readfile(req)[1]
+    expect(final == payload3 or final == payload4,
+      'serialized replacement payload mismatch: ' .. tostring(final))
+    expect(vim.uv.fs_lstat(xdg .. '/nvim-remote/.workspace-request.lock') == nil,
+      'request lock was left behind after race round ' .. round)
+  end
 
   local xdg_link, victim_dir, victim_file = tmpdir(), tmpdir(), tmpdir() .. '/victim'
   vim.fn.mkdir(xdg_link .. '/nvim-remote', 'p')
@@ -1193,6 +1262,31 @@ check('all workspace registration entry points reject newline paths and names', 
     if item.name == 'r3-safe' then safe_registered = true end
   end
   expect(not safe_registered, 'rejected add_swap registered a workspace')
+end)
+
+check('add_dir expands $VAR before checking newline children', function()
+  local parent = tmpdir()
+  vim.fn.mkdir(parent .. '/child\nname', 'p')
+  table.insert(oil_roots, parent)
+  local previous = vim.env.WS4_ROOT
+  vim.env.WS4_ROOT = parent
+  local notices = {}
+  local original_notify = vim.notify
+  vim.notify = function(message, level)
+    table.insert(notices, { message = tostring(message), level = level })
+  end
+  local ok, err = xpcall(function()
+    workspaces.add_dir('$WS4_ROOT')
+  end, debug.traceback)
+  vim.notify = original_notify
+  if previous == nil then vim.env.WS4_ROOT = nil else vim.env.WS4_ROOT = previous end
+  if not ok then error(err, 0) end
+  expect(#notices >= 1 and notices[1].level == vim.log.levels.WARN,
+    '$VAR add_dir bypassed newline guard: ' .. vim.inspect(notices))
+  for _, item in ipairs(workspaces.get()) do
+    expect(not item.name:find('\n', 1, true) and not item.path:find('\n', 1, true),
+      'newline workspace reached registry: ' .. vim.inspect(item))
+  end
 end)
 
 for _, dir in ipairs({ fixture, sub_source, root_a, root_b }) do vim.fn.delete(dir, 'rf') end

@@ -13,9 +13,27 @@ local scan = require("md-agenda.scan")
 
 -- 注释格式: <!-- md-agenda:begin id=N src=PATH --> ... <!-- md-agenda:end -->
 local BEGIN_FMT = "<!-- md-agenda:begin id=%d src=%s -->"
+local BEGIN_ENC_FMT = "<!-- md-agenda:begin id=%d src_enc=%s -->"
 local END_FMT = "<!-- md-agenda:end -->"
 local BEGIN_PAT = "^<!%-%- md%-agenda:begin id=(%d+) src=(.+) %-%->$"
+local BEGIN_ENC_PAT = "^<!%-%- md%-agenda:begin id=(%d+) src_enc=(%x+) %-%->$"
 local END_PAT = "^<!%-%- md%-agenda:end %-%->$"
+
+local function needs_src_encoding(path)
+  return path:find("\n", 1, true) ~= nil or path:find("\r", 1, true) ~= nil
+end
+
+local function encode_src(path)
+  return (path:gsub(".", function(c)
+    return ("%02x"):format(c:byte())
+  end))
+end
+
+local function decode_src(hex)
+  return (hex:gsub("%x%x", function(byte)
+    return string.char(tonumber(byte, 16))
+  end))
+end
 
 -- 单 buffer 模型:同时只存在一个 bulk buffer
 local state = {
@@ -103,6 +121,10 @@ local function parse_buffer(buf)
   for i = 1, #lines do
     local line = lines[i]
     local bid, bsrc = line:match(BEGIN_PAT)
+    if not bid then
+      local eid, hex = line:match(BEGIN_ENC_PAT)
+      if eid then bid, bsrc = eid, decode_src(hex) end
+    end
     if bid then
       if cur then
         cur.malformed = true
@@ -179,7 +201,10 @@ local function render(buf, items)
         end_lnum = it.lnum + #orig - 1,
         orig_lines = orig,
       }
-      table.insert(lines, BEGIN_FMT:format(id, file))
+      local marker = needs_src_encoding(file)
+        and BEGIN_ENC_FMT:format(id, encode_src(file))
+        or BEGIN_FMT:format(id, file)
+      table.insert(lines, marker)
       vim.list_extend(lines, orig)
       table.insert(lines, END_FMT)
       table.insert(lines, "")
@@ -349,6 +374,17 @@ function M.writeback(buf)
   end
 
   local blocks, orphans, validation_errors = parse_buffer(buf)
+  local malformed_orphans = {}
+  for _, line in ipairs(orphans) do
+    if line:match("^#+%s%[.%]%[") and not parse.is_task_line(line) then
+      table.insert(malformed_orphans, line)
+    end
+  end
+  if #malformed_orphans > 0 then
+    vim.notify(("md-agenda: 写回中止: orphan 区存在格式不合法的 task 行(标记区后缺少空白): %s"):format(
+      malformed_orphans[1]), vim.log.levels.ERROR)
+    return false
+  end
   local ops = {}  -- file -> { replaces={}, deletes={}, appends={} }
   local seen = {}
 

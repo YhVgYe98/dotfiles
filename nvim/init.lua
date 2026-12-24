@@ -15,10 +15,36 @@ local function ensure_dir(dir)
     end
 end
 
+local function sweep_stale_fennel_temps()
+    if vim.fn.isdirectory(cache_dir) == 0 then return end
+    local handle = vim.uv.fs_scandir(cache_dir)
+    if not handle then return end
+    local prefix = fennel_name .. "."
+    local suffix = ".tmp"
+    while true do
+        local name = vim.uv.fs_scandir_next(handle)
+        if not name then break end
+        if name:sub(1, #prefix) == prefix and name:sub(-#suffix) == suffix then
+            local rest = name:sub(#prefix + 1, -#suffix - 1)
+            local pid_text = rest:match("^(%d+)%.")
+            local pid = pid_text and tonumber(pid_text)
+            if pid and pid ~= vim.fn.getpid() then
+                local ok, result, err = pcall(vim.uv.kill, pid, 0)
+                local dead = (not ok)
+                    or (result ~= 0 and (err == nil or tostring(err):find("ESRCH", 1, true) ~= nil))
+                if dead then
+                    pcall(vim.fn.delete, vim.fs.joinpath(cache_dir, name))
+                end
+            end
+        end
+    end
+end
+
 -- 下载 fennel.lua
 if vim.fn.filereadable(fennel_path) == 0 then
     ensure_dir(cache_dir)
     ensure_dir(data_dir)
+    sweep_stale_fennel_temps()
 
     local url = "https://fennel-lang.org/downloads/fennel-" .. fennel_version .. ".lua"
     print("Downloading Fennel compiler...")

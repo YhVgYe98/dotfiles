@@ -3,7 +3,7 @@
 (local PKG {})
 
 ;; Diff review layout for vimdiff and the unified Fugitive diff tabs.
-(set vim.opt.diffopt "internal,filler,closeoff,indent-heuristic,algorithm:histogram,inline:char,linematch:60,context:8")
+(set vim.opt.diffopt "internal,filler,closeoff,indent-heuristic,algorithm:histogram,inline:char,linematch:60,context:8,iwhite")
 
 ;; ]] / [[ jump between changes in diff code windows: native ]c/[c for vimdiff and
 ;; Fugitive panes; elsewhere keep Vim's built-in section motions.

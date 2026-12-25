@@ -916,7 +916,7 @@ local function diff_hl_at(win, lnum, col)
   end)
 end
 local function check_panel_style(panes)
-  expect(vim.o.diffopt == 'internal,filler,closeoff,indent-heuristic,algorithm:histogram,inline:char,linematch:60,context:8',
+  expect(vim.o.diffopt == 'internal,filler,closeoff,indent-heuristic,algorithm:histogram,inline:char,linematch:60,context:8,iwhite',
     'effective diffopt is ' .. vim.o.diffopt)
   expect(vim.api.nvim_get_option_value('diff', { win = panes.left_win })
     and vim.api.nvim_get_option_value('diff', { win = panes.right_win }), 'review panes are not in native diff mode')
@@ -1198,7 +1198,7 @@ check('gd opens a unified index..worktree diff tab for a file buffer', guard(fun
   expect(vim.bo[source].modifiable == true and vim.bo[source].readonly == false,
     'gd worktree buffer is not editable')
   expect_buf_text(right_buf, 'a\nB\nc', 'gd worktree right side')
-  expect(vim.o.diffopt == 'internal,filler,closeoff,indent-heuristic,algorithm:histogram,inline:char,linematch:60,context:8',
+  expect(vim.o.diffopt == 'internal,filler,closeoff,indent-heuristic,algorithm:histogram,inline:char,linematch:60,context:8,iwhite',
     'gd changed the effective diffopt')
   vim.api.nvim_set_current_win(right_win)
   local close_notices = capture_notices(function() press('q') end)
@@ -1458,7 +1458,7 @@ check('overview file row opens a two-column Fugitive diff with base left and tar
     expect(vim.api.nvim_get_option_value('winhighlight', { win = win }) == '',
       'diff window overrides theme colors: ' .. vim.inspect(vim.api.nvim_get_option_value('winhighlight', { win = win })))
   end
-  expect(vim.o.diffopt == 'internal,filler,closeoff,indent-heuristic,algorithm:histogram,inline:char,linematch:60,context:8',
+  expect(vim.o.diffopt == 'internal,filler,closeoff,indent-heuristic,algorithm:histogram,inline:char,linematch:60,context:8,iwhite',
     'effective diffopt is ' .. vim.o.diffopt)
   expect_buf_text(left_buf, show_text(fixture_repo, f_root .. ':base.lua'), 'base.lua left side')
   expect_buf_text(right_buf, show_text(fixture_repo, f_modify .. ':base.lua'), 'base.lua right side')
